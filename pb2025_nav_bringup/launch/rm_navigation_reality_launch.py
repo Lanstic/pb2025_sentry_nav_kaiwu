@@ -129,6 +129,12 @@ def generate_launch_description():
         description="Full path to the RVIZ config file to use",
     )
 
+    declare_use_imu_rotator_cmd = DeclareLaunchArgument(
+        "use_imu_rotator",
+        default_value="True",
+        description="Rotate Livox IMU into the base frame before point_lio",
+    )
+
     declare_use_rviz_cmd = DeclareLaunchArgument(
         "use_rviz", default_value="True", description="Whether to start RVIZ"
     )
@@ -191,6 +197,14 @@ def generate_launch_description():
         }.items(),
     )
 
+    imu_rotator_node = Node(
+        package="sentry_robot_comm",
+        executable="imu_frame_rotator",
+        name="imu_frame_rotator",
+        output="screen",
+        condition=IfCondition(LaunchConfiguration("use_imu_rotator")),
+    )
+
     joy_teleop_cmd = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(launch_dir, "joy_teleop_launch.py")),
         launch_arguments={
@@ -215,12 +229,14 @@ def generate_launch_description():
     ld.add_action(declare_rviz_config_file_cmd)
     ld.add_action(declare_use_robot_state_pub_cmd)
     ld.add_action(declare_use_rviz_cmd)
+    ld.add_action(declare_use_imu_rotator_cmd)
     ld.add_action(declare_use_respawn_cmd)
 
     # Add the actions to launch all of the navigation nodes
     ld.add_action(start_robot_state_publisher_cmd)
     ld.add_action(start_livox_ros_driver2_node)
     ld.add_action(bringup_cmd)
+    ld.add_action(imu_rotator_node)
     ld.add_action(joy_teleop_cmd)
     ld.add_action(rviz_cmd)
 
