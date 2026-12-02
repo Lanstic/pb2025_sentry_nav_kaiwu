@@ -20,6 +20,8 @@ Panels:
     Splitter Ratio: 0.5
   - Class: nav2_rviz_plugins/Navigation 2
     Name: Navigation 2
+  - Class: waypoint_editor/WaypointEditorPanel
+    Name: Waypoint Editor
 Visualization Manager:
   Class: ""
   Displays:
@@ -340,9 +342,9 @@ Visualization Manager:
           Value: true
       Enabled: true
       Name: Controller
-    - Class: rviz_default_plugins/MarkerArray
+    - Class: rviz_default_plugins/Marker
       Enabled: true
-      Name: WayPoints
+      Name: WaypointLine
       Namespaces:
         {}
       Topic:
@@ -350,7 +352,19 @@ Visualization Manager:
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: waypoints
+        Value: waypoint_line
+      Value: true
+    - Class: rviz_default_plugins/InteractiveMarkers
+      Enabled: true
+      Name: WaypointMarkers
+      Show Axes: false
+      Show Descriptions: true
+      Update Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /interactive_marker_server/update
       Value: true
   Enabled: true
   Global Options:
@@ -375,6 +389,7 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: initialpose
     - Class: nav2_rviz_plugins/GoalTool
+    - Class: waypoint_editor/WaypointEditorTool
   Transformation:
     Current:
       Class: rviz_default_plugins/TF
