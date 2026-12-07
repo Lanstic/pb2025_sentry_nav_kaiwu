@@ -68,3 +68,39 @@ ros2 service call /reload_waypoints std_srvs/srv/Trigger
 
 1. SLAM 模式下 `map→odom` 会被修正，**地图坐标会漂移**；长时间存档的航点可能失效，测试时建议按当前位姿现场生成航点。
 2. 与 `waypoint_editor` 配合时，编辑器保存的 CSV 可直接被本节点读取。
+
+## 关于比赛（RM 规则不允许赛前建图）的用法
+
+RM 规则不允许赛前建图，因此实际比赛时只能**边建图边导航**（`bash ~/start_nav.sh`，SLAM 模式）。
+这时不需要任何地图文件或先验点云，航点可以直接预先写好，原因是：
+
+> slam_toolbox 启动时 `map→odom` 为单位阵，**`map` 坐标系原点 = 机器人启动时的位姿**。
+
+所以只要每次从**同一位置、同一朝向**启动，预先写好的 map 坐标航点即可复用（误差仅来自 SLAM 漂移）。
+
+使用步骤：
+
+```bash
+# 1) 起 SLAM（建图 + 导航同时进行）
+bash ~/start_nav.sh
+
+# 2) 等 lifecycle 全部 active 后启动巡逻
+ros2 run pb2025_waypoint_patrol waypoint_patrol --ros-args \
+  -p waypoint_file:=$HOME/ros_ws/src/pb2025_sentry_nav_kaiwu/pb2025_waypoint_patrol/config/a_wp_start.csv \
+  -p loop:=true -p autostart:=true
+```
+
+注意事项：
+
+1. **起点必须固定**（位置 + 朝向），否则整组航点会整体平移/旋转；
+2. 航点必须在**已建图区域**内，否则规划报 `outside map bounds`；
+3. 建议启动后先把场地走一遍再巡逻，或按“由近到远”编排航点；
+4. 长时间巡逻 SLAM 会有累积漂移，航点数量不宜过多；
+5. 现场可用 RViz 的 Waypoint Editor 在实时 SLAM 地图上微调后重新保存 CSV。
+
+示例文件：
+
+| 文件 | 说明 |
+|---|---|
+| `config/waypoints_example.csv` | 四角示例（±0.5 m） |
+| `config/a_wp_start.csv` | 实测可用的一组场地航点（3 点） |

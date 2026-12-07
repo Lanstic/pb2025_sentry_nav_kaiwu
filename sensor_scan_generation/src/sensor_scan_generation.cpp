@@ -14,6 +14,8 @@
 
 #include "sensor_scan_generation/sensor_scan_generation.hpp"
 
+#include <cmath>
+
 #include "pcl_ros/transforms.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -26,16 +28,23 @@ SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & o
   this->declare_parameter<std::string>("lidar_frame", "");
   this->declare_parameter<std::string>("base_frame", "");
   this->declare_parameter<std::string>("robot_base_frame", "");
+  this->declare_parameter<std::string>("yaw_offset_topic", "/nav_yaw_offset");
 
   this->get_parameter("lidar_frame", lidar_frame_);
   this->get_parameter("base_frame", base_frame_);
   this->get_parameter("robot_base_frame", robot_base_frame_);
+  this->get_parameter("yaw_offset_topic", yaw_offset_topic_);
 
   tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
   tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
   br_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
   pub_laser_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("sensor_scan", 2);
+
+  // 小陀螺期间由 nav_yaw_offset 发布，用于冻结导航看到的朝向
+  yaw_offset_sub_ = this->create_subscription<std_msgs::msg::Float64>(
+    yaw_offset_topic_, 20,
+    [this](const std_msgs::msg::Float64::SharedPtr msg) { yaw_offset_ = msg->data; });
   pub_chassis_odometry_ = this->create_publisher<nav_msgs::msg::Odometry>("odometry", 2);
 
   rmw_qos_profile_t qos_profile = {
@@ -53,7 +62,7 @@ SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & o
   laser_cloud_sub_.subscribe(this, "registered_scan", qos_profile);
 
   sync_ = std::make_unique<message_filters::Synchronizer<SyncPolicy>>(
-    SyncPolicy(100), odometry_sub_, laser_cloud_sub_);
+    SyncPolicy(8000), odometry_sub_, laser_cloud_sub_);
   sync_->registerCallback(
     std::bind(
       &SensorScanGenerationNode::laserCloudAndOdometryHandler, this, std::placeholders::_1,
@@ -75,6 +84,13 @@ void SensorScanGenerationNode::laserCloudAndOdometryHandler(
 
   tf_odom_to_chassis = tf_odom_to_lidar * tf_lidar_to_chassis;
   tf_odom_to_robot_base = tf_odom_to_lidar * tf_lidar_to_robot_base_;
+
+  if (std::fabs(yaw_offset_) > 1e-6) {
+    tf2::Quaternion q_offset;
+    q_offset.setRPY(0.0, 0.0, yaw_offset_);
+    tf_odom_to_chassis.setRotation(q_offset * tf_odom_to_chassis.getRotation());
+    tf_odom_to_robot_base.setRotation(q_offset * tf_odom_to_robot_base.getRotation());
+  }
 
   publishTransform(
     tf_odom_to_chassis, odometry_msg->header.frame_id, base_frame_, pcd_msg->header.stamp);
