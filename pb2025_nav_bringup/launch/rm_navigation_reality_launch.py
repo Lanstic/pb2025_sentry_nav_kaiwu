@@ -14,16 +14,44 @@
 
 
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import yaml
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    RegisterEventHandler,
+    SetLaunchConfiguration,
+)
 from launch.conditions import IfCondition
+from launch.event_handlers import OnShutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, TextSubstitution
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterFile
 from nav2_common.launch import RewrittenYaml
+
+
+def select_mppi_params(context, profile):
+    source = Path(LaunchConfiguration("params_file").perform(context))
+    params = yaml.safe_load(source.read_text())
+    overrides = yaml.safe_load(profile.read_text())
+    for node, configuration in overrides.items():
+        params[node]["ros__parameters"].update(configuration["ros__parameters"])
+
+    temporary = TemporaryDirectory(prefix="pb2025-mppi-")
+    merged = Path(temporary.name) / "nav2_params.yaml"
+    merged.write_text(yaml.safe_dump(params, sort_keys=False))
+
+    return [
+        RegisterEventHandler(OnShutdown(on_shutdown=lambda _event, _ctx: temporary.cleanup())),
+        SetLaunchConfiguration("params_file", str(merged)),
+    ]
 
 
 def generate_launch_description():
@@ -97,6 +125,13 @@ def generate_launch_description():
             bringup_dir, "config", "reality", "nav2_params.yaml"
         ),
         description="Full path to the ROS2 parameters file to use for all launched nodes",
+    )
+
+    declare_use_mppi_cmd = DeclareLaunchArgument(
+        "use_mppi",
+        default_value="False",
+        choices=["True", "False", "true", "false"],
+        description="Use the MPPI controller and the terminal approach speed limit",
     )
 
     declare_autostart_cmd = DeclareLaunchArgument(
@@ -224,6 +259,7 @@ def generate_launch_description():
     ld.add_action(declare_prior_pcd_file_cmd)
     ld.add_action(declare_use_sim_time_cmd)
     ld.add_action(declare_params_file_cmd)
+    ld.add_action(declare_use_mppi_cmd)
     ld.add_action(declare_autostart_cmd)
     ld.add_action(declare_use_composition_cmd)
     ld.add_action(declare_rviz_config_file_cmd)
@@ -231,6 +267,14 @@ def generate_launch_description():
     ld.add_action(declare_use_rviz_cmd)
     ld.add_action(declare_use_imu_rotator_cmd)
     ld.add_action(declare_use_respawn_cmd)
+
+    ld.add_action(
+        OpaqueFunction(
+            function=select_mppi_params,
+            args=[Path(bringup_dir) / "config" / "reality" / "mppi_trial.yaml"],
+            condition=IfCondition(LaunchConfiguration("use_mppi")),
+        )
+    )
 
     # Add the actions to launch all of the navigation nodes
     ld.add_action(start_robot_state_publisher_cmd)

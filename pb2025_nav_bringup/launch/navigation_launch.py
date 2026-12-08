@@ -19,7 +19,7 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, SetEnvironmentVariable
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import IfElseSubstitution, LaunchConfiguration, PythonExpression
 from launch_ros.actions import LoadComposableNodes, Node
 from launch_ros.descriptions import ComposableNode, ParameterFile
 from nav2_common.launch import RewrittenYaml
@@ -38,6 +38,7 @@ def generate_launch_description():
     container_name_full = (namespace, "/", container_name)
     use_respawn = LaunchConfiguration("use_respawn")
     log_level = LaunchConfiguration("log_level")
+    use_mppi = LaunchConfiguration("use_mppi", default="False")
 
     lifecycle_nodes = [
         "controller_server",
@@ -209,6 +210,11 @@ def generate_launch_description():
                 respawn_delay=2.0,
                 parameters=[configured_params],
                 arguments=["--ros-args", "--log-level", log_level],
+                remappings=[
+                    ("cmd_vel", IfElseSubstitution(
+                        use_mppi, if_value="cmd_vel_controller", else_value="cmd_vel"
+                    )),
+                ],
             ),
             Node(
                 package="nav2_bt_navigator",
@@ -309,7 +315,9 @@ def generate_launch_description():
                 name="behavior_server",
                 parameters=[configured_params],
                 remappings=[
-                    ("cmd_vel", "cmd_vel_nav2_result"),  # remap output
+                    ("cmd_vel", IfElseSubstitution(
+                        use_mppi, if_value="cmd_vel_controller", else_value="cmd_vel_nav2_result"
+                    )),
                 ],
             ),
             ComposableNode(

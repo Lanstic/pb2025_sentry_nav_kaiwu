@@ -14,6 +14,9 @@
 
 #include "fake_vel_transform/fake_vel_transform.hpp"
 
+#include <cmath>
+#include <stdexcept>
+
 #include "tf2/utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -22,6 +25,8 @@ namespace fake_vel_transform
 
 constexpr double EPSILON = 1e-5;
 constexpr double CONTROLLER_TIMEOUT = 0.5;
+constexpr auto ODOMETRY_TIMEOUT = std::chrono::milliseconds(500);
+constexpr auto VELOCITY_TIMEOUT = std::chrono::milliseconds(250);
 
 FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
 : Node("fake_vel_transform", options)
@@ -36,6 +41,8 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   this->declare_parameter<std::string>("input_cmd_vel_topic", "");
   this->declare_parameter<std::string>("output_cmd_vel_topic", "");
   this->declare_parameter<float>("init_spin_speed", 0.0);
+  this->declare_parameter<bool>("spin_while_moving", false);
+  this->declare_parameter<double>("max_linear_speed", 0.0);
 
   this->get_parameter("robot_base_frame", robot_base_frame_);
   this->get_parameter("fake_robot_base_frame", fake_robot_base_frame_);
@@ -45,36 +52,42 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   this->get_parameter("input_cmd_vel_topic", input_cmd_vel_topic_);
   this->get_parameter("output_cmd_vel_topic", output_cmd_vel_topic_);
   this->get_parameter("init_spin_speed", spin_speed_);
+  this->get_parameter("spin_while_moving", spin_while_moving_);
+  this->get_parameter("max_linear_speed", max_linear_speed_);
+  if (!std::isfinite(max_linear_speed_) || max_linear_speed_ < 0.0) {
+    throw std::invalid_argument("max_linear_speed must be finite and nonnegative");
+  }
 
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
   cmd_vel_chassis_pub_ =
     this->create_publisher<geometry_msgs::msg::Twist>(output_cmd_vel_topic_, 1);
 
-  cmd_spin_sub_ = this->create_subscription<example_interfaces::msg::Float32>(
-    cmd_spin_topic_, 1, std::bind(&FakeVelTransform::cmdSpinCallback, this, std::placeholders::_1));
   cmd_vel_sub_ = this->create_subscription<geometry_msgs::msg::Twist>(
     input_cmd_vel_topic_, 10,
     std::bind(&FakeVelTransform::cmdVelCallback, this, std::placeholders::_1));
 
   odom_sub_filter_.subscribe(this, odom_topic_);
-  local_plan_sub_filter_.subscribe(this, local_plan_topic_);
   odom_sub_filter_.registerCallback(
     std::bind(&FakeVelTransform::odometryCallback, this, std::placeholders::_1));
-  local_plan_sub_filter_.registerCallback(
-    std::bind(&FakeVelTransform::localPlanCallback, this, std::placeholders::_1));
 
-  // In Navigation2 Humble release, the velocity is published by the controller without timestamped.
-  // We consider the velocity is published at the same time as local_plan.
-  // Therefore, we use ApproximateTime policy to synchronize `cmd_vel` and `odometry`.
-  sync_ = std::make_unique<message_filters::Synchronizer<SyncPolicy>>(
-    SyncPolicy(100), odom_sub_filter_, local_plan_sub_filter_);
-  sync_->registerCallback(
-    std::bind(&FakeVelTransform::syncCallback, this, std::placeholders::_1, std::placeholders::_2));
+  if (!spin_while_moving_) {
+    cmd_spin_sub_ = this->create_subscription<example_interfaces::msg::Float32>(
+      cmd_spin_topic_, 1, std::bind(&FakeVelTransform::cmdSpinCallback, this, std::placeholders::_1));
+    local_plan_sub_filter_.subscribe(this, local_plan_topic_);
+    local_plan_sub_filter_.registerCallback(
+      std::bind(&FakeVelTransform::localPlanCallback, this, std::placeholders::_1));
 
-  // 50Hz Timer to send transform from `robot_base_frame` to `fake_robot_base_frame`
+    // Humble publishes an unstamped Twist. Pair the odometry and path timestamps
+    // to approximate the timestamp of the legacy controller's velocity command.
+    sync_ = std::make_unique<message_filters::Synchronizer<SyncPolicy>>(
+      SyncPolicy(100), odom_sub_filter_, local_plan_sub_filter_);
+    sync_->registerCallback(
+      std::bind(&FakeVelTransform::syncCallback, this, std::placeholders::_1, std::placeholders::_2));
+  }
+
   timer_ = this->create_wall_timer(
-    std::chrono::milliseconds(20), std::bind(&FakeVelTransform::publishTransform, this));
+    std::chrono::milliseconds(20), std::bind(&FakeVelTransform::timerCallback, this));
 }
 
 void FakeVelTransform::cmdSpinCallback(const example_interfaces::msg::Float32::SharedPtr msg)
@@ -84,7 +97,17 @@ void FakeVelTransform::cmdSpinCallback(const example_interfaces::msg::Float32::S
 
 void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr & msg)
 {
-  // NOTE: Haven't synced with local_plan
+  if (spin_while_moving_) {
+    const auto stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
+    const auto yaw = tf2::getYaw(msg->pose.pose.orientation);
+    if (stamp > last_odometry_stamp_ && std::isfinite(yaw)) {
+      current_robot_base_angle_ = yaw;
+      last_odometry_stamp_ = stamp;
+      last_odometry_received_ = std::chrono::steady_clock::now();
+    }
+    return;
+  }
+
   if ((rclcpp::Clock().now() - last_controller_activate_time_).seconds() > CONTROLLER_TIMEOUT) {
     current_robot_base_angle_ = tf2::getYaw(msg->pose.pose.orientation);
   }
@@ -92,6 +115,25 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
 
 void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
 {
+  if (spin_while_moving_) {
+    // MPPI does not publish the legacy local_plan timestamp. Use fresh odometry
+    // directly and do not retain a command that could be replayed after stopping.
+    last_velocity_received_ = std::chrono::steady_clock::now();
+    if (
+      last_velocity_received_ - last_odometry_received_ > ODOMETRY_TIMEOUT ||
+      !std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y))
+    {
+      fixed_motion_active_ = false;
+      cmd_vel_chassis_pub_->publish(geometry_msgs::msg::Twist());
+      return;
+    }
+
+    const auto command = transformVelocity(msg, current_robot_base_angle_);
+    fixed_motion_active_ = command.linear.x != 0.0 || command.linear.y != 0.0;
+    cmd_vel_chassis_pub_->publish(command);
+    return;
+  }
+
   std::lock_guard<std::mutex> lock(cmd_vel_mutex_);
   const bool is_zero_vel = std::abs(msg->linear.x) < EPSILON && std::abs(msg->linear.y) < EPSILON &&
                            std::abs(msg->angular.z) < EPSILON;
@@ -132,6 +174,25 @@ void FakeVelTransform::syncCallback(
   cmd_vel_chassis_pub_->publish(aft_tf_vel);
 }
 
+void FakeVelTransform::timerCallback()
+{
+  if (spin_while_moving_) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool odometry_is_fresh = now - last_odometry_received_ <= ODOMETRY_TIMEOUT;
+    if (fixed_motion_active_ && (!odometry_is_fresh ||
+      now - last_velocity_received_ > VELOCITY_TIMEOUT))
+    {
+      cmd_vel_chassis_pub_->publish(geometry_msgs::msg::Twist());
+      fixed_motion_active_ = false;
+    }
+    if (!odometry_is_fresh) {
+      return;
+    }
+  }
+
+  publishTransform();
+}
+
 void FakeVelTransform::publishTransform()
 {
   geometry_msgs::msg::TransformStamped t;
@@ -148,9 +209,20 @@ geometry_msgs::msg::Twist FakeVelTransform::transformVelocity(
   const geometry_msgs::msg::Twist::SharedPtr & twist, float yaw_diff)
 {
   geometry_msgs::msg::Twist aft_tf_vel;
-  aft_tf_vel.angular.z = twist->angular.z + spin_speed_;
+  if (spin_while_moving_) {
+    const bool moving = std::hypot(twist->linear.x, twist->linear.y) > EPSILON;
+    aft_tf_vel.angular.z = moving ? spin_speed_ : 0.0;
+  } else {
+    aft_tf_vel.angular.z = twist->angular.z + spin_speed_;
+  }
   aft_tf_vel.linear.x = twist->linear.x * cos(yaw_diff) + twist->linear.y * sin(yaw_diff);
   aft_tf_vel.linear.y = -twist->linear.x * sin(yaw_diff) + twist->linear.y * cos(yaw_diff);
+  const auto speed = std::hypot(aft_tf_vel.linear.x, aft_tf_vel.linear.y);
+  if (max_linear_speed_ > 0.0 && speed > max_linear_speed_) {
+    const double scale = max_linear_speed_ / speed;
+    aft_tf_vel.linear.x *= scale;
+    aft_tf_vel.linear.y *= scale;
+  }
   return aft_tf_vel;
 }
 

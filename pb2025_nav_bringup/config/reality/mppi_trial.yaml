@@ -1,0 +1,37 @@
+controller_server:
+  ros__parameters:
+    min_y_velocity_threshold: 0.001
+    FollowPath:
+      plugin: "goal_approach_controller::GoalApproachController"
+      inner_plugin: "nav2_mppi_controller::MPPIController"
+      approach_distance: 1.0
+      approach_velocity: 0.2
+      motion_model: "Omni"
+      model_dt: 0.05
+      time_steps: 40
+      batch_size: 600
+      iteration_count: 1
+      vx_max: 1.0
+      vx_min: -1.0
+      vy_max: 0.6
+      wz_max: 0.0
+      vx_std: 0.15
+      vy_std: 0.15
+      wz_std: 0.05
+      prune_distance: 1.5
+      transform_tolerance: 0.15
+      visualize: false
+      critics: ["ConstraintCritic", "CostCritic", "GoalCritic", "PathAlignCritic", "PathFollowCritic"]
+      CostCritic:
+        consider_footprint: false  # PB2025 uses a circular robot_radius in the local costmap.
+
+fake_vel_transform:
+  ros__parameters:
+    init_spin_speed: 1.5
+    spin_while_moving: true
+
+velocity_smoother:
+  ros__parameters:
+    # 1.0 m/s cruising (MPPI vx_max) with smoother headroom so it is not clamped
+    max_velocity: [1.1, 0.6, 0.0]
+    min_velocity: [-1.1, -0.6, 0.0]
