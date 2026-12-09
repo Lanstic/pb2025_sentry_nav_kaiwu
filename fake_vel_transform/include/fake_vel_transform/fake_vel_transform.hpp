@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,6 +28,7 @@
 #include "message_filters/sync_policies/approximate_time.h"
 #include "message_filters/synchronizer.h"
 #include "nav_msgs/msg/odometry.hpp"
+#include "sensor_msgs/msg/imu.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "tf2_ros/transform_broadcaster.h"
@@ -46,8 +48,11 @@ private:
   void localPlanCallback(const nav_msgs::msg::Path::ConstSharedPtr & msg);
   void cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg);
   void cmdSpinCallback(example_interfaces::msg::Float32::SharedPtr msg);
+  void imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg);
+  void spinKeepAliveCallback();
   void timerCallback();
-  void publishTransform();
+  void publishTransform(const rclcpp::Time & stamp);
+  void publishFakeOdometry(const nav_msgs::msg::Odometry & odometry, int64_t stamp);
   geometry_msgs::msg::Twist transformVelocity(
     const geometry_msgs::msg::Twist::SharedPtr & twist, float yaw_diff);
 
@@ -63,8 +68,17 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_chassis_pub_;
 
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr fake_odometry_pub_;
+  struct OdomSample
+  {
+    int64_t stamp;
+    double x;
+    double y;
+  };
+  std::deque<OdomSample> odometry_history_;
 
   rclcpp::TimerBase::SharedPtr timer_;
+  rclcpp::TimerBase::SharedPtr spin_keepalive_timer_;
 
   std::string robot_base_frame_;
   std::string fake_robot_base_frame_;
@@ -72,11 +86,16 @@ private:
   std::string local_plan_topic_;
   std::string cmd_spin_topic_;
   std::string input_cmd_vel_topic_;
+  std::string imu_topic_;
   std::string output_cmd_vel_topic_;
   float spin_speed_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
+  rclcpp::Time last_imu_stamp_{0, 0, RCL_ROS_TIME};
+  bool imu_ready_{false};
+  std::chrono::steady_clock::time_point last_imu_wall_{};
   bool spin_while_moving_;
-  double max_linear_speed_;
 
+  bool always_spin_{false};
   std::mutex cmd_vel_mutex_;
   geometry_msgs::msg::Twist::SharedPtr latest_cmd_vel_;
   double current_robot_base_angle_{0.0};

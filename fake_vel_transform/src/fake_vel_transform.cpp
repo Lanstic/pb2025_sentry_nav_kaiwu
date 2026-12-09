@@ -15,7 +15,6 @@
 #include "fake_vel_transform/fake_vel_transform.hpp"
 
 #include <cmath>
-#include <stdexcept>
 
 #include "tf2/utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
@@ -27,6 +26,8 @@ constexpr double EPSILON = 1e-5;
 constexpr double CONTROLLER_TIMEOUT = 0.5;
 constexpr auto ODOMETRY_TIMEOUT = std::chrono::milliseconds(500);
 constexpr auto VELOCITY_TIMEOUT = std::chrono::milliseconds(250);
+constexpr int64_t ODOMETRY_WINDOW_NS = 250000000;
+constexpr int64_t ODOMETRY_MIN_WINDOW_NS = 120000000;
 
 FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
 : Node("fake_vel_transform", options)
@@ -42,7 +43,7 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   this->declare_parameter<std::string>("output_cmd_vel_topic", "");
   this->declare_parameter<float>("init_spin_speed", 0.0);
   this->declare_parameter<bool>("spin_while_moving", false);
-  this->declare_parameter<double>("max_linear_speed", 0.0);
+  this->declare_parameter<bool>("always_spin", false);
 
   this->get_parameter("robot_base_frame", robot_base_frame_);
   this->get_parameter("fake_robot_base_frame", fake_robot_base_frame_);
@@ -53,15 +54,20 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   this->get_parameter("output_cmd_vel_topic", output_cmd_vel_topic_);
   this->get_parameter("init_spin_speed", spin_speed_);
   this->get_parameter("spin_while_moving", spin_while_moving_);
-  this->get_parameter("max_linear_speed", max_linear_speed_);
-  if (!std::isfinite(max_linear_speed_) || max_linear_speed_ < 0.0) {
-    throw std::invalid_argument("max_linear_speed must be finite and nonnegative");
-  }
+  this->get_parameter("always_spin", always_spin_);
+  this->declare_parameter<std::string>("imu_topic", "livox/imu_rotated");
+  this->get_parameter("imu_topic", imu_topic_);
+  imu_sub_ = this->create_subscription<sensor_msgs::msg::Imu>(
+    imu_topic_, rclcpp::SensorDataQoS(),
+    std::bind(&FakeVelTransform::imuCallback, this, std::placeholders::_1));
 
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
   cmd_vel_chassis_pub_ =
     this->create_publisher<geometry_msgs::msg::Twist>(output_cmd_vel_topic_, 1);
+  spin_keepalive_timer_ = this->create_wall_timer(
+    std::chrono::milliseconds(50),
+    std::bind(&FakeVelTransform::spinKeepAliveCallback, this));
 
   cmd_vel_sub_ = this->create_subscription<geometry_msgs::msg::Twist>(
     input_cmd_vel_topic_, 10,
@@ -71,7 +77,9 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   odom_sub_filter_.registerCallback(
     std::bind(&FakeVelTransform::odometryCallback, this, std::placeholders::_1));
 
-  if (!spin_while_moving_) {
+  if (spin_while_moving_) {
+    fake_odometry_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("odometry_fake", 10);
+  } else {
     cmd_spin_sub_ = this->create_subscription<example_interfaces::msg::Float32>(
       cmd_spin_topic_, 1, std::bind(&FakeVelTransform::cmdSpinCallback, this, std::placeholders::_1));
     local_plan_sub_filter_.subscribe(this, local_plan_topic_);
@@ -90,6 +98,20 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
     std::chrono::milliseconds(20), std::bind(&FakeVelTransform::timerCallback, this));
 }
 
+void FakeVelTransform::imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg)
+{
+  const rclcpp::Time stamp(msg->header.stamp);
+  if (imu_ready_) {
+    const double dt = (stamp - last_imu_stamp_).seconds();
+    if (dt > 1e-4 && dt < 0.1) {
+      current_robot_base_angle_ += msg->angular_velocity.z * dt;
+    }
+  }
+  last_imu_stamp_ = stamp;
+  last_imu_wall_ = std::chrono::steady_clock::now();
+  imu_ready_ = true;
+}
+
 void FakeVelTransform::cmdSpinCallback(const example_interfaces::msg::Float32::SharedPtr msg)
 {
   spin_speed_ = msg->data;
@@ -100,10 +122,37 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
   if (spin_while_moving_) {
     const auto stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
     const auto yaw = tf2::getYaw(msg->pose.pose.orientation);
-    if (stamp > last_odometry_stamp_ && std::isfinite(yaw)) {
-      current_robot_base_angle_ = yaw;
+    const auto & p = msg->pose.pose.position;
+    if (stamp > last_odometry_stamp_ && std::isfinite(yaw) &&
+      std::isfinite(p.x) && std::isfinite(p.y))
+    {
+      const auto received = std::chrono::steady_clock::now();
+      if (received - last_odometry_received_ > ODOMETRY_TIMEOUT ||
+        stamp - last_odometry_stamp_ > 500000000)
+      {
+        odometry_history_.clear();
+      }
+      // 补偿角以 IMU(200 Hz) 积分为主：4 rad/s 自转时 /odometry 的 yaw 存在
+      // 尖峰（实测 P99 可达 100+ rad/s），直接采用会把指令方向带偏。
+      // odom 只做慢速修正（吸收 IMU 零偏），大跳变直接忽略。
+      const bool imu_fresh =
+        last_imu_wall_ != std::chrono::steady_clock::time_point{} &&
+        std::chrono::steady_clock::now() - last_imu_wall_ < std::chrono::milliseconds(300);
+      if (imu_fresh) {
+        double err = yaw - current_robot_base_angle_;
+        while (err > 3.141592653589793) err -= 6.283185307179586;
+        while (err < -3.141592653589793) err += 6.283185307179586;
+        if (std::fabs(err) < 0.5) {
+          current_robot_base_angle_ += 0.15 * err;
+        }
+      } else {
+        current_robot_base_angle_ = yaw;  // IMU 断流时退回 odom
+      }
       last_odometry_stamp_ = stamp;
-      last_odometry_received_ = std::chrono::steady_clock::now();
+      last_odometry_received_ = received;
+      // Match the upstream odom-to-base transform's measurement time.
+      publishTransform(rclcpp::Time(msg->header.stamp));
+      publishFakeOdometry(*msg, stamp);
     }
     return;
   }
@@ -111,6 +160,40 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
   if ((rclcpp::Clock().now() - last_controller_activate_time_).seconds() > CONTROLLER_TIMEOUT) {
     current_robot_base_angle_ = tf2::getYaw(msg->pose.pose.orientation);
   }
+}
+
+void FakeVelTransform::publishFakeOdometry(
+  const nav_msgs::msg::Odometry & odometry, int64_t stamp)
+{
+  const auto & position = odometry.pose.pose.position;
+  odometry_history_.push_back({stamp, position.x, position.y});
+  while (odometry_history_.size() > 1 &&
+    stamp - odometry_history_[1].stamp >= ODOMETRY_WINDOW_NS)
+  {
+    odometry_history_.pop_front();
+  }
+
+  auto output = odometry;
+  output.child_frame_id = fake_robot_base_frame_;
+  tf2::Quaternion physical_orientation;
+  tf2::fromMsg(odometry.pose.pose.orientation, physical_orientation);
+  tf2::Quaternion remove_yaw;
+  remove_yaw.setRPY(0.0, 0.0, -current_robot_base_angle_);
+  const auto fake_orientation = physical_orientation * remove_yaw;
+  output.pose.pose.orientation = tf2::toMsg(fake_orientation);
+  output.twist.twist = geometry_msgs::msg::Twist();
+
+  const auto & oldest = odometry_history_.front();
+  const auto elapsed_ns = stamp - oldest.stamp;
+  if (elapsed_ns >= ODOMETRY_MIN_WINDOW_NS) {
+    const double seconds = elapsed_ns * 1e-9;
+    const auto yaw = tf2::getYaw(fake_orientation);
+    const double dx = position.x - oldest.x;
+    const double dy = position.y - oldest.y;
+    output.twist.twist.linear.x = (dx * std::cos(yaw) + dy * std::sin(yaw)) / seconds;
+    output.twist.twist.linear.y = (-dx * std::sin(yaw) + dy * std::cos(yaw)) / seconds;
+  }
+  fake_odometry_pub_->publish(output);
 }
 
 void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
@@ -185,18 +268,16 @@ void FakeVelTransform::timerCallback()
       cmd_vel_chassis_pub_->publish(geometry_msgs::msg::Twist());
       fixed_motion_active_ = false;
     }
-    if (!odometry_is_fresh) {
-      return;
-    }
+    return;
   }
 
-  publishTransform();
+  publishTransform(this->get_clock()->now());
 }
 
-void FakeVelTransform::publishTransform()
+void FakeVelTransform::publishTransform(const rclcpp::Time & stamp)
 {
   geometry_msgs::msg::TransformStamped t;
-  t.header.stamp = this->get_clock()->now();
+  t.header.stamp = stamp;
   t.header.frame_id = robot_base_frame_;
   t.child_frame_id = fake_robot_base_frame_;
   tf2::Quaternion q;
@@ -211,19 +292,32 @@ geometry_msgs::msg::Twist FakeVelTransform::transformVelocity(
   geometry_msgs::msg::Twist aft_tf_vel;
   if (spin_while_moving_) {
     const bool moving = std::hypot(twist->linear.x, twist->linear.y) > EPSILON;
-    aft_tf_vel.angular.z = moving ? spin_speed_ : 0.0;
+    aft_tf_vel.angular.z = (moving || always_spin_) ? spin_speed_ : 0.0;
   } else {
     aft_tf_vel.angular.z = twist->angular.z + spin_speed_;
   }
   aft_tf_vel.linear.x = twist->linear.x * cos(yaw_diff) + twist->linear.y * sin(yaw_diff);
   aft_tf_vel.linear.y = -twist->linear.x * sin(yaw_diff) + twist->linear.y * cos(yaw_diff);
-  const auto speed = std::hypot(aft_tf_vel.linear.x, aft_tf_vel.linear.y);
-  if (max_linear_speed_ > 0.0 && speed > max_linear_speed_) {
-    const double scale = max_linear_speed_ / speed;
-    aft_tf_vel.linear.x *= scale;
-    aft_tf_vel.linear.y *= scale;
-  }
   return aft_tf_vel;
+}
+
+void FakeVelTransform::spinKeepAliveCallback()
+{
+  // 全程自转：控制器没有下发（停车/未开始导航）时，仍按 spin_speed_ 让底盘自转。
+  if (!spin_while_moving_ || !always_spin_) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (
+    last_velocity_received_ != std::chrono::steady_clock::time_point{} &&
+    now - last_velocity_received_ < std::chrono::milliseconds(200))
+  {
+    return;  // 控制器正在下发，交给 cmdVelCallback
+  }
+  geometry_msgs::msg::Twist keep_alive;
+  keep_alive.angular.z = spin_speed_;
+  cmd_vel_chassis_pub_->publish(keep_alive);
+  fixed_motion_active_ = false;
 }
 
 }  // namespace fake_vel_transform

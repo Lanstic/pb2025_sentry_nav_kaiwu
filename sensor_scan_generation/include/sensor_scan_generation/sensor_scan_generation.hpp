@@ -42,8 +42,14 @@ private:
     const nav_msgs::msg::Odometry::ConstSharedPtr & odometry,
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr & laserCloud2);
 
-  tf2::Transform getTransform(
-    const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time);
+  bool getTransform(
+    const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time,
+    tf2::Transform & out);
+
+  // TF 查询失败时不要发布单位阵（会表现为位姿跳到原点），直接跳过该周期。
+  tf2::Transform previous_transform_;
+  rclcpp::Time previous_stamp_{0, 0, RCL_ROS_TIME};
+  bool has_previous_{false};
 
   void publishTransform(
     const tf2::Transform & transform, const std::string & parent_frame,

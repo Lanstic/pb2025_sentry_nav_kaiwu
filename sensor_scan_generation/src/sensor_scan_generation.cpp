@@ -79,8 +79,12 @@ void SensorScanGenerationNode::laserCloudAndOdometryHandler(
   tf2::Transform tf_odom_to_lidar;
 
   tf2::fromMsg(odometry_msg->pose.pose, tf_odom_to_lidar);
-  tf_lidar_to_robot_base_ = getTransform(lidar_frame_, robot_base_frame_, pcd_msg->header.stamp);
-  tf_lidar_to_chassis = getTransform(lidar_frame_, base_frame_, pcd_msg->header.stamp);
+  if (
+    !getTransform(lidar_frame_, robot_base_frame_, pcd_msg->header.stamp, tf_lidar_to_robot_base_) ||
+    !getTransform(lidar_frame_, base_frame_, pcd_msg->header.stamp, tf_lidar_to_chassis))
+  {
+    return;  // 不要用单位阵顶替，否则位姿会跳到原点
+  }
 
   tf_odom_to_chassis = tf_odom_to_lidar * tf_lidar_to_chassis;
   tf_odom_to_robot_base = tf_odom_to_lidar * tf_lidar_to_robot_base_;
@@ -102,18 +106,21 @@ void SensorScanGenerationNode::laserCloudAndOdometryHandler(
   pub_laser_cloud_->publish(out);
 }
 
-tf2::Transform SensorScanGenerationNode::getTransform(
-  const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time)
+bool SensorScanGenerationNode::getTransform(
+  const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time,
+  tf2::Transform & out)
 {
   try {
     auto transform_stamped = tf_buffer_->lookupTransform(
-      target_frame, source_frame, time, rclcpp::Duration::from_seconds(0.5));
-    tf2::Transform transform;
-    tf2::fromMsg(transform_stamped.transform, transform);
-    return transform;
+      target_frame, source_frame, time, rclcpp::Duration::from_seconds(0.1));
+    tf2::fromMsg(transform_stamped.transform, out);
+    return true;
   } catch (tf2::TransformException & ex) {
-    RCLCPP_WARN(this->get_logger(), "TF lookup failed: %s. Returning identity.", ex.what());
-    return tf2::Transform::getIdentity();
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 2000,
+      "TF lookup %s->%s failed: %s. Skipping this cycle.", target_frame.c_str(),
+      source_frame.c_str(), ex.what());
+    return false;
   }
 }
 
@@ -144,19 +151,15 @@ void SensorScanGenerationNode::publishOdometry(
   out.pose.pose.position.z = origin.z();
   out.pose.pose.orientation = tf2::toMsg(transform.getRotation());
 
-  static tf2::Transform previous_transform;
-  static auto previous_time = std::chrono::steady_clock::now();
-  const auto current_time = std::chrono::steady_clock::now();
+  // 用消息时间戳做差分并设 dt 下限：原来用 steady_clock 差分，
+  // 消息成簇到达时 dt 极小，会把速度放大成几十 rad/s 的尖峰。
+  const double dt = has_previous_ ? (stamp - previous_stamp_).seconds() : 0.0;
 
-  const double dt =
-    std::chrono::duration_cast<std::chrono::nanoseconds>(current_time - previous_time).count() *
-    1e-9;
-
-  if (dt > 0) {
-    const auto linear_velocity = (transform.getOrigin() - previous_transform.getOrigin()) / dt;
+  if (has_previous_ && dt > 0.02 && dt < 1.0) {
+    const auto linear_velocity = (transform.getOrigin() - previous_transform_.getOrigin()) / dt;
 
     const tf2::Quaternion q_diff =
-      transform.getRotation() * previous_transform.getRotation().inverse();
+      transform.getRotation() * previous_transform_.getRotation().inverse();
     const auto angular_velocity = q_diff.getAxis() * q_diff.getAngle() / dt;
 
     out.twist.twist.linear.x = linear_velocity.x();
@@ -167,8 +170,9 @@ void SensorScanGenerationNode::publishOdometry(
     out.twist.twist.angular.z = angular_velocity.z();
   }
 
-  previous_transform = transform;
-  previous_time = current_time;
+  previous_transform_ = transform;
+  previous_stamp_ = stamp;
+  has_previous_ = true;
 
   pub_chassis_odometry_->publish(out);
 }

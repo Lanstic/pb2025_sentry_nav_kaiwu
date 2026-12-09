@@ -1,5 +1,6 @@
 controller_server:
   ros__parameters:
+    odom_topic: odometry_fake
     min_y_velocity_threshold: 0.001
     FollowPath:
       plugin: "goal_approach_controller::GoalApproachController"
@@ -9,16 +10,16 @@ controller_server:
       motion_model: "Omni"
       model_dt: 0.05
       time_steps: 40
-      batch_size: 600
+      batch_size: 1000
       iteration_count: 1
-      vx_max: 1.0
-      vx_min: -1.0
+      vx_max: 2.5
+      vx_min: -2.5
       vy_max: 0.6
       wz_max: 0.0
-      vx_std: 0.15
-      vy_std: 0.15
+      vx_std: 0.80          # 跟随 vx_max(2.5) 缩放，否则采样集中在 0 附近跑不快
+      vy_std: 0.80
       wz_std: 0.05
-      prune_distance: 1.5
+      prune_distance: 2.5
       transform_tolerance: 0.15
       visualize: false
       critics: ["ConstraintCritic", "CostCritic", "GoalCritic", "PathAlignCritic", "PathFollowCritic"]
@@ -27,11 +28,12 @@ controller_server:
 
 fake_vel_transform:
   ros__parameters:
-    init_spin_speed: 1.5
+    init_spin_speed: 4.0
     spin_while_moving: true
+    always_spin: true                # 全程自转：停车/空闲时也按 init_spin_speed 转
 
 velocity_smoother:
   ros__parameters:
-    # 1.0 m/s cruising (MPPI vx_max) with smoother headroom so it is not clamped
-    max_velocity: [1.1, 0.6, 0.0]
-    min_velocity: [-1.1, -0.6, 0.0]
+    # 2.5 m/s cruising (MPPI vx_max) with smoother headroom so it is not clamped
+    max_velocity: [2.6, 0.6, 0.0]
+    min_velocity: [-2.6, -0.6, 0.0]
