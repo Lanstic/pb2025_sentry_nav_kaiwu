@@ -38,6 +38,8 @@ class LidarAxisController(Node):
         self.declare_parameter('ff', 0.65)
         self.declare_parameter('kp', 5.0)
         self.declare_parameter('max_rate', 2.0)
+        self.declare_parameter('center_rate', 0.6)      # idle 时回正的最大角速度
+        self.declare_parameter('center_enabled', True)  # idle 时是否自动回正
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
         self.declare_parameter('lidar_frame', 'front_mid360')
@@ -126,12 +128,28 @@ class LidarAxisController(Node):
         if self.joint_angle is None:
             return
         axis = wrap(base_yaw + self.joint_angle + math.pi / 2.0)
-        if self.path is None or (now - self.path_t).nanoseconds * 1e-9 > 3.0:
-            return
-        theta = self.tangent(pos.x, pos.y)
-        if theta is None:
-            return
         axis = wrap(base_yaw + self.joint_angle + math.pi / 2.0)
+        stale = (self.path is None) or ((now - self.path_t).nanoseconds * 1e-9 > 3.0)
+        theta = None if stale else self.tangent(pos.x, pos.y)
+        if theta is None:
+            # 空闲：慢速回正到「正对车头」(joint = 0)，让每段起步的初始偏差都小
+            if not bool(self.get_parameter('center_enabled').value):
+                return
+            if self.joint_cmd is None:
+                self.joint_cmd = self.imu_yaw if self.imu_yaw is not None else 0.0
+            dt = 0.02 if self.last_t is None else max(1e-3, (now - self.last_t).nanoseconds * 1e-9)
+            self.last_t = now
+            joint_now = wrap(axis - base_yaw - math.pi / 2.0)
+            rate = max(-1.0, min(1.0, 3.0 * joint_now))
+            lim = float(self.get_parameter('center_rate').value)
+            rate = max(-lim, min(lim, -rate))
+            self.joint_cmd = wrap(self.joint_cmd + rate * dt)
+            self.ref = None
+            g = JointState()
+            g.name = ['gimbal_pitch_joint', 'gimbal_yaw_joint']
+            g.position = [self.pitch, self.joint_cmd]
+            self.pub.publish(g)
+            return
 
         dt = 0.02 if self.last_t is None else max(1e-3, (now - self.last_t).nanoseconds * 1e-9)
         self.last_t = now
