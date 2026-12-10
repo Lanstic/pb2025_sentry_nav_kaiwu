@@ -22,7 +22,10 @@
 namespace sensor_scan_generation
 {
 
-constexpr int64_t MAX_TF_LEAD_NS = 50000000;
+constexpr int64_t MAX_TF_LEAD_NS = 150000000;
+// 动态底盘 TF 由关节话题驱动，时间戳可能比里程计晚几十毫秒；
+// 查询时间主动回退一小段，避免 "extrapolation into the future" 丢帧。
+constexpr int64_t TF_QUERY_BACKOFF_NS = 40000000;
 
 SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & options)
 : Node("sensor_scan_generation", options)
@@ -94,9 +97,10 @@ void SensorScanGenerationNode::odometryHandler(
   tf2::Transform tf_odom_to_robot_base;
   tf2::Transform tf_odom_to_lidar;
   tf2::fromMsg(odometry_msg->pose.pose, tf_odom_to_lidar);
+  const rclcpp::Time query_stamp(pose_stamp.nanoseconds() - TF_QUERY_BACKOFF_NS);
   if (
-    !getTransform(lidar_frame_, robot_base_frame_, pose_stamp, tf_lidar_to_robot_base) ||
-    !getTransform(lidar_frame_, base_frame_, pose_stamp, tf_lidar_to_chassis))
+    !getTransform(lidar_frame_, robot_base_frame_, query_stamp, tf_lidar_to_robot_base) ||
+    !getTransform(lidar_frame_, base_frame_, query_stamp, tf_lidar_to_chassis))
   {
     return;
   }

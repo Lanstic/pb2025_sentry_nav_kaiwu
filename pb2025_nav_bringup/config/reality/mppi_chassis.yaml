@@ -15,10 +15,10 @@ controller_server:
       iteration_count: 1
       vx_max: 0.25
       vx_min: -0.25
-      vy_max: 0.50
+      vy_max: 1.50
       wz_max: 0.0
       vx_std: 0.2
-      vy_std: 0.2
+      vy_std: 0.6
       wz_std: 0.05
       prune_distance: 2.5
       transform_tolerance: 0.15
@@ -42,5 +42,5 @@ fake_vel_transform:
 
 velocity_smoother:
   ros__parameters:
-    max_velocity: [0.25, 0.50, 0.0]
-    min_velocity: [-0.25, -0.50, 0.0]
+    max_velocity: [0.25, 1.50, 0.0]
+    min_velocity: [-0.25, -1.50, 0.0]
