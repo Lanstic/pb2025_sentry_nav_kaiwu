@@ -1,0 +1,7 @@
+topic_counts {'/serial/gimbal_joint_state': 2946, '/tf': 3118, '/tf_static': 1}
+duration 58.88 s, samples 2946, period median / P95 19.993 / 20.042 ms
+exact TF matches 2946, max residual 5.551e-17 rad; static [('gimbal_yaw', 'front_mid360', 1.0)]
+first angle -1.3184 deg; last angle 13.0957 deg; sweep 15.9082 deg
+   0-3    s median -1.318 deg, span 0.000 deg, n=151
+  30-33   s median -1.318 deg, span 15.029 deg, n=150
+  33-36   s median +13.096 deg, span 1.626 deg, n=150

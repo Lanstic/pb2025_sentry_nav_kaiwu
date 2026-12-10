@@ -1,0 +1,5 @@
+operator reference: chassis fixed, mount +Y aligned at start; a counterclockwise step viewed from above at end
+aligned relative yaw -1.3184 deg; after CCW +13.0954 deg; change +14.4138 deg
+IMU yaw change +13.6174 deg; total relative angle span during step 15.9082 deg
+aligned / turned sample counts 150 / 150
+aligned / turned relative angle spans 0.0000 / 0.0439 deg

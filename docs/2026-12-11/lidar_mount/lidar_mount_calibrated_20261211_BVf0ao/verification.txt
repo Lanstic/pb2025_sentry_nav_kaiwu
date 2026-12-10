@@ -1,0 +1,4 @@
+Topic counts: {'/serial/gimbal_joint_state': 898, '/tf': 898, '/tf_static': 2}
+Live paired samples: 898. Maximum composition residual: 0.000e+00 rad.
+Stationary measured median: raw relative yaw +1.5381°, calibrated +2.8581°.
+Alignment pose from earlier physical calibration: -1.3184° raw, +0.0016° calibrated.
