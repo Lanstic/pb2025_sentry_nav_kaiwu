@@ -55,6 +55,7 @@ class LidarAxisController(Node):
         self.joint_cmd = None
         self.ref = None
         self.last_t = None
+        self.new_path = False
 
         self.create_subscription(Path, self.get_parameter('path_topic').value, self.on_path, 10)
         self.create_subscription(JointState, '/serial/gimbal_joint_state', self.on_joint, 50)
@@ -65,6 +66,9 @@ class LidarAxisController(Node):
 
     def on_path(self, msg):
         if msg.poses:
+            # 新路径（航点切换/重规划）到达时打标记，用于预瞄
+            if self.path is None or len(msg.poses) != len(self.path.poses):
+                self.new_path = True
             self.path = msg
             self.path_t = self.get_clock().now()
 
@@ -154,10 +158,10 @@ class LidarAxisController(Node):
         dt = 0.02 if self.last_t is None else max(1e-3, (now - self.last_t).nanoseconds * 1e-9)
         self.last_t = now
         tau = float(self.get_parameter('filter_tau').value)
-        if self.ref is None:
-            # 起步先把参考对齐到当前光轴，再平滑收敛到切线，避免瞬间大角度指令
-            self.ref = axis
-            self.ref_target = theta
+        if self.ref is None or self.new_path:
+            # 预瞄：新路径一到达就把参考设成当前切线，让云台以最大速率提前转过去
+            self.ref = theta
+            self.new_path = False
             omega_ref = 0.0
         else:
             step = wrap(theta - self.ref) * (1.0 - math.exp(-dt / tau)) if tau > 0 else wrap(theta - self.ref)
