@@ -1,0 +1,21 @@
+ROI center [-1.    2.37] radius .25 m; reference time 1796909111.4553938
+/livox/lidar frames 36
+  usable frames 0 near frames 0 marked frames 0
+/registered_scan frames 13
+  -0.173 stamp_age_ms 1146.6 odom nearN 8 nearZ [0.353, 0.358, 0.359, 3.437, 3.441] rimZ [0.355, 0.358, 3.43, 3.442, 3.452] markedN 0 markedZ [] markedHeight []
+  -0.066 stamp_age_ms 803.4 odom nearN 2 nearZ [3.453, 3.453, 3.453, 3.453, 3.453] rimZ [0.356, 0.358, 3.446, 3.454, 3.461] markedN 0 markedZ [] markedHeight []
+  0.52 stamp_age_ms 839.9 odom nearN 3 nearZ [3.433, 3.435, 3.438, 3.439, 3.439] rimZ [3.425, 3.429, 3.438, 3.443, 3.453] markedN 0 markedZ [] markedHeight []
+  0.836 stamp_age_ms 705.1 odom nearN 2 nearZ [3.461, 3.461, 3.461, 3.461, 3.461] rimZ [3.447, 3.45, 3.455, 3.463, 3.471] markedN 0 markedZ [] markedHeight []
+  usable frames 13 near frames 13 marked frames 0
+/terrain_map frames 16
+  -0.777 stamp_age_ms 641.6 odom nearN 22 nearZ [0.347, 0.352, 0.353, 0.357, 0.36] rimZ [0.342, 0.347, 0.352, 0.357, 0.362] markedN 0 markedZ [] markedHeight []
+  -0.272 stamp_age_ms 847.1 odom nearN 20 nearZ [0.352, 0.355, 0.358, 0.36, 0.367] rimZ [0.352, 0.356, 0.358, 0.361, 0.369] markedN 0 markedZ [] markedHeight []
+  0.292 stamp_age_ms 861.7 odom nearN 5 nearZ [0.351, 0.353, 0.355, 0.355, 0.359] rimZ [0.359, 0.359, 0.361, 0.363, 0.365] markedN 0 markedZ [] markedHeight []
+  0.538 stamp_age_ms 757.4 odom nearN 0 nearZ [] rimZ [0.359, 0.359, 0.359, 0.359, 0.359] markedN 0 markedZ [] markedHeight []
+  usable frames 16 near frames 10 marked frames 0
+/terrain_map_ext frames 14
+  -0.762 stamp_age_ms 656.2 odom nearN 17 nearZ [0.346, 0.352, 0.353, 0.354, 0.36] rimZ [0.341, 0.347, 0.351, 0.357, 0.361] markedN 0 markedZ [] markedHeight []
+  -0.287 stamp_age_ms 832.2 odom nearN 27 nearZ [0.351, 0.353, 0.356, 0.358, 0.36] rimZ [0.351, 0.355, 0.358, 0.361, 0.363] markedN 0 markedZ [] markedHeight []
+  0.317 stamp_age_ms 786.5 odom nearN 5 nearZ [0.351, 0.353, 0.355, 0.355, 0.359] rimZ [0.359, 0.359, 0.361, 0.363, 0.365] markedN 0 markedZ [] markedHeight []
+  0.851 stamp_age_ms 819.6 odom nearN 0 nearZ [] rimZ [0.359, 0.359, 0.359, 0.359, 0.359] markedN 0 markedZ [] markedHeight []
+  usable frames 14 near frames 10 marked frames 0

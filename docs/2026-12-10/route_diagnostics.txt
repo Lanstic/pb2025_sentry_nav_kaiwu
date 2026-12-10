@@ -1,0 +1,16 @@
+goals: [(16.712, 'Begin navigating from current location (0.03, 0.02) to (0.20, 7.59)', 'Goal succeeded'), (32.178, 'Begin navigating from current location (0.18, 7.72) to (-0.92, -1.36)', 'Goal succeeded'), (22.705, 'Begin navigating from current location (-0.85, -1.62) to (0.15, 3.57)', 'Goal succeeded'), (10.751, 'Begin navigating from current location (0.11, 3.69) to (-0.72, -1.13)', 'Goal succeeded')]
+selected return goal Begin navigating from current location (0.18, 7.72) to (-0.92, -1.36) timestamp 1796909086.5777905 1796909118.7554512
+/cmd_vel_nav2_result peak vy 0.5 motion_gap_s (0.485, 1796909089.523, 1796909090.008)
+/cmd_vel peak vy 0.502 motion_gap_s (0.484, 1796909089.525, 1796909090.008)
+/serial/robot_motion peak vy 0.493 motion_gap_s (0.336, 1796909097.619, 1796909097.955)
+/odometry_fake peak vy 0.734 motion_gap_s (0.594, 1796909116.528, 1796909117.121)
+nearest lethal sample 0.724 from center [-0.903  6.173] to [-1.625  6.225] at_s 16.993 resolution 0.05000000074505806
+historical patch alignment [-1.    2.37] transform [-0.4502 -0.1001 -0.    ] clipped mean error 0.076 identity error 0.233 map support 1540 1106
+coverage 17 of 93
+historical_patch_cells_nonzero_frames 0 max_cells 0
+historical patch closest approach 0.591 at 1796909111.4553938 seconds from return start 24.878
+ROI -1.00012254273596 2.3699710199230744 1796909111455393780 1796909086577790464 1796909118755451136
+FAILURE 1796909147.163131 costmap_dt_ms 50.5 center [-0.464  1.281] center_cost 199 nearest lethal [-0.025  1.375] dist 0.449
+FAIL_ROI -0.024999955669044116 1.3750000391155563 1796909147213663066
+FAILURE 1796909147.3078396 costmap_dt_ms -94.2 center [-0.448  1.34 ] center_cost 250 nearest lethal [-0.075  1.525] dist 0.416
+FAIL_ROI -0.07499995641410218 1.5250000413507305 1796909147213663066
