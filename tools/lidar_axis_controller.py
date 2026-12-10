@@ -76,14 +76,10 @@ class LidarAxisController(Node):
             self.pitch = j['gimbal_pitch_joint']
 
     def tf_yaw(self, frame):
-        # map 帧的静态 TF 对新节点可能不可达（late-joiner QoS），退回 odom
-        for target in (self.get_parameter('map_frame').value, 'odom'):
-            try:
-                t = self.buf.lookup_transform(target, frame, rclpy.time.Time())
-                return yaw_of(t.transform.rotation), t.transform.translation
-            except Exception:
-                continue
-        raise RuntimeError('no tf')
+        # 必须与 /plan 同系（map），否则切线与姿态不在同一坐标系
+        target = self.get_parameter('map_frame').value
+        t = self.buf.lookup_transform(target, frame, rclpy.time.Time())
+        return yaw_of(t.transform.rotation), t.transform.translation
 
     def tangent(self, px, py):
         pts = [(p.pose.position.x, p.pose.position.y) for p in self.path.poses]
@@ -135,12 +131,15 @@ class LidarAxisController(Node):
         theta = self.tangent(pos.x, pos.y)
         if theta is None:
             return
+        axis = wrap(base_yaw + self.joint_angle + math.pi / 2.0)
 
         dt = 0.02 if self.last_t is None else max(1e-3, (now - self.last_t).nanoseconds * 1e-9)
         self.last_t = now
         tau = float(self.get_parameter('filter_tau').value)
         if self.ref is None:
-            self.ref = theta
+            # 起步先把参考对齐到当前光轴，再平滑收敛到切线，避免瞬间大角度指令
+            self.ref = axis
+            self.ref_target = theta
             omega_ref = 0.0
         else:
             step = wrap(theta - self.ref) * (1.0 - math.exp(-dt / tau)) if tau > 0 else wrap(theta - self.ref)
