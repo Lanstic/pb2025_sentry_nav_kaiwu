@@ -13,12 +13,12 @@ controller_server:
       time_steps: 30
       batch_size: 600
       iteration_count: 1
-      vx_max: 0.25
-      vx_min: -0.25
-      vy_max: 1.50
+      vx_max: 1.50
+      vx_min: -1.50
+      vy_max: 1.00
       wz_max: 0.0
-      vx_std: 0.2
-      vy_std: 0.6
+      vx_std: 0.6
+      vy_std: 0.4
       wz_std: 0.05
       prune_distance: 2.5
       transform_tolerance: 0.15
@@ -42,5 +42,13 @@ fake_vel_transform:
 
 velocity_smoother:
   ros__parameters:
-    max_velocity: [0.25, 1.50, 0.0]
-    min_velocity: [-0.25, -1.50, 0.0]
+    max_velocity: [1.50, 1.00, 0.0]
+    min_velocity: [-1.50, -1.00, 0.0]
+
+# 自救/恢复动作（spin/backup）—— 800mm 车体下原 1.0 rad/s 太剧烈，收敛一档
+behavior_server:
+  ros__parameters:
+    max_rotational_vel: 0.6
+    min_rotational_vel: 0.30
+    rotational_acc_lim: 1.5
+    simulate_ahead_time: 3.0
