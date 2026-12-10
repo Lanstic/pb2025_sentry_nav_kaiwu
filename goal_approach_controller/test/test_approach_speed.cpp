@@ -33,3 +33,29 @@ TEST(ApproachSpeed, keepsSlowAndZeroTranslationCommands)
   EXPECT_DOUBLE_EQ(cmd.linear.y, 0.1);
   EXPECT_DOUBLE_EQ(cmd.angular.z, 0.4);
 }
+
+TEST(ApproachSpeed, blendsTheLimitWithTheOriginalCommand)
+{
+  geometry_msgs::msg::Twist cmd;
+  cmd.linear.x = -0.3;
+  cmd.linear.y = 0.4;
+  cmd.angular.z = 0.5;
+
+  limitApproachSpeed(cmd, 0.2, 0.5);
+
+  EXPECT_NEAR(cmd.linear.x, -0.21, 1e-9);
+  EXPECT_NEAR(cmd.linear.y, 0.28, 1e-9);
+  EXPECT_NEAR(cmd.angular.z, 0.35, 1e-9);
+}
+
+TEST(ApproachSpeed, leavesTheCommandUnchangedAtTheOuterEdge)
+{
+  geometry_msgs::msg::Twist cmd;
+  cmd.linear.x = 0.6;
+  cmd.angular.z = 0.4;
+
+  limitApproachSpeed(cmd, 0.2, 1.0);
+
+  EXPECT_DOUBLE_EQ(cmd.linear.x, 0.6);
+  EXPECT_DOUBLE_EQ(cmd.angular.z, 0.4);
+}

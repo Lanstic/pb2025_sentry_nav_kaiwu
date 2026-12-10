@@ -140,6 +140,32 @@ colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
 
 #### 2.3.1 仿真
 
+**Loopback 路径跟踪**
+
+ROS 2 Humble 下，在 `~/ros_ws` 使用旁边 COD 仓库中的 `nav2_loopback_sim` 构建独立的仿真工作区。
+
+```bash
+cd ~/ros_ws
+source /opt/ros/humble/setup.bash
+colcon --log-base pb2025_loopback_ws/log build \
+  --paths pb2025_sentry_nav_kaiwu/pb2025_nav_bringup \
+          pb2025_sentry_nav_kaiwu/goal_approach_controller \
+          cod_-rm2026_-navigation_kaiwu/src/nav2_loopback_sim \
+  --build-base pb2025_loopback_ws/build --install-base pb2025_loopback_ws/install \
+  --cmake-args -DBUILD_TESTING=OFF
+source pb2025_loopback_ws/install/local_setup.bash
+export ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+ros2 launch pb2025_nav_bringup rm_navigation_loopback_launch.py
+```
+
+在使用相同 ROS 环境变量的终端运行 `rviz2 -d "$(ros2 pkg prefix nav2_bringup)/share/nav2_bringup/rviz/nav2_default_view.rviz"`。用 **2D Pose Estimate** 设定初始位置，再用 **Nav2 Goal** 下发目标。默认地图中可从 `(1.55, 4.64)` 开始，目标为 `(3.55, 4.64)`。
+
+[Loopback 参数](pb2025_nav_bringup/config/simulation/loopback_nav2_params.yaml)复用实车的代价地图几何、Theta* 和到点判据。仿真用底盘坐标系积分速度，适合做 MPPI 路径跟踪基线。建图漂移和云台相对底盘的运动需要带传感器数据的仿真或录包回放。
+
+Loopback 的 `FollowPath.approach_transition_distance` 控制进入接近区时的限速过渡。当前配置从离目标 1.00 m 处开始过渡，在 0.35 m 内执行 0.20 m/s 上限。MPPI 的 `PathAlignCritic.offset_from_furthest` 设为 12，让侧移时更早使用路径对齐评分。
+
+**Gazebo**
+
 单机器人：
 
 导航模式：
@@ -173,6 +199,8 @@ blue_standard_robot1={x: 5.6, y: 1.4, yaw: 3.14}; \
 ```
 
 #### 2.3.2 实车
+
+独立底盘的 MPPI 试验配置可用 `use_mppi:=True mppi_profile:=chassis` 选择。该配置从串口反馈读取编码器相对角，发布动态的 `base_footprint → gimbal_yaw`，并按下位机的坐标约定转换平移指令。启用该配置时，应由这一路发布底盘到云台的 TF，启动脚本里的同名静态 TF 会与它冲突。相对角或里程计断流时，速度转换节点会输出零速度。
 
 建图模式：
 

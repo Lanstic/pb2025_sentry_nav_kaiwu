@@ -42,6 +42,9 @@ private:
     const nav_msgs::msg::Odometry::ConstSharedPtr & odometry,
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr & laserCloud2);
 
+  // 与扫描解耦：直接用 lidar_odometry 发布 TF 和 /odometry，扫描卡顿时也不会断流
+  void odometryHandler(const nav_msgs::msg::Odometry::ConstSharedPtr & odometry);
+
   bool getTransform(
     const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time,
     tf2::Transform & out);
@@ -77,11 +80,14 @@ private:
   message_filters::Subscriber<nav_msgs::msg::Odometry> odometry_sub_;
   message_filters::Subscriber<sensor_msgs::msg::PointCloud2> laser_cloud_sub_;
 
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odometry_only_sub_;
+  double odom_pub_period_s_{0.02};
+  rclcpp::Time last_odom_pub_stamp_{0, 0, RCL_ROS_TIME};
+  bool has_odom_pub_{false};
+
   using SyncPolicy = message_filters::sync_policies::ApproximateTime<
     nav_msgs::msg::Odometry, sensor_msgs::msg::PointCloud2>;
   std::unique_ptr<message_filters::Synchronizer<SyncPolicy>> sync_;
-
-  tf2::Transform tf_lidar_to_robot_base_;
 };
 
 }  // namespace sensor_scan_generation

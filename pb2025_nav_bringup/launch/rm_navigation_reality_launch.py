@@ -37,10 +37,15 @@ from launch_ros.descriptions import ParameterFile
 from nav2_common.launch import RewrittenYaml
 
 
-def select_mppi_params(context, profile):
+def select_mppi_params(context, config_dir):
+    profile = LaunchConfiguration("mppi_profile").perform(context)
+    profile_path = config_dir / {
+        "trial": "mppi_trial.yaml",
+        "chassis": "mppi_chassis.yaml",
+    }[profile]
     source = Path(LaunchConfiguration("params_file").perform(context))
     params = yaml.safe_load(source.read_text())
-    overrides = yaml.safe_load(profile.read_text())
+    overrides = yaml.safe_load(profile_path.read_text())
     for node, configuration in overrides.items():
         params[node]["ros__parameters"].update(configuration["ros__parameters"])
 
@@ -48,10 +53,24 @@ def select_mppi_params(context, profile):
     merged = Path(temporary.name) / "nav2_params.yaml"
     merged.write_text(yaml.safe_dump(params, sort_keys=False))
 
-    return [
+    actions = [
         RegisterEventHandler(OnShutdown(on_shutdown=lambda _event, _ctx: temporary.cleanup())),
         SetLaunchConfiguration("params_file", str(merged)),
     ]
+    if profile == "chassis":
+        scan_params = params["sensor_scan_generation"]["ros__parameters"]
+        actions.append(
+            Node(
+                package="tf2_ros",
+                executable="static_transform_publisher",
+                name="lidar_mount_tf",
+                arguments=[
+                    "--frame-id", scan_params["robot_base_frame"],
+                    "--child-frame-id", scan_params["lidar_frame"],
+                ],
+            )
+        )
+    return actions
 
 
 def generate_launch_description():
@@ -132,6 +151,12 @@ def generate_launch_description():
         default_value="False",
         choices=["True", "False", "true", "false"],
         description="Use the MPPI controller and the terminal approach speed limit",
+    )
+    declare_mppi_profile_cmd = DeclareLaunchArgument(
+        "mppi_profile",
+        default_value="trial",
+        choices=["trial", "chassis"],
+        description="MPPI profile. Chassis uses the serial encoder and publishes the lidar mount TF",
     )
 
     declare_autostart_cmd = DeclareLaunchArgument(
@@ -242,6 +267,7 @@ def generate_launch_description():
 
     joy_teleop_cmd = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(launch_dir, "joy_teleop_launch.py")),
+        condition=IfCondition(LaunchConfiguration("use_joy_teleop")),
         launch_arguments={
             "namespace": namespace,
             "use_sim_time": use_sim_time,
@@ -260,18 +286,24 @@ def generate_launch_description():
     ld.add_action(declare_use_sim_time_cmd)
     ld.add_action(declare_params_file_cmd)
     ld.add_action(declare_use_mppi_cmd)
+    ld.add_action(declare_mppi_profile_cmd)
     ld.add_action(declare_autostart_cmd)
     ld.add_action(declare_use_composition_cmd)
     ld.add_action(declare_rviz_config_file_cmd)
     ld.add_action(declare_use_robot_state_pub_cmd)
     ld.add_action(declare_use_rviz_cmd)
+    ld.add_action(
+        DeclareLaunchArgument(
+            "use_joy_teleop", default_value="True", description="Start joystick teleoperation"
+        )
+    )
     ld.add_action(declare_use_imu_rotator_cmd)
     ld.add_action(declare_use_respawn_cmd)
 
     ld.add_action(
         OpaqueFunction(
             function=select_mppi_params,
-            args=[Path(bringup_dir) / "config" / "reality" / "mppi_trial.yaml"],
+            args=[Path(bringup_dir) / "config" / "reality"],
             condition=IfCondition(LaunchConfiguration("use_mppi")),
         )
     )

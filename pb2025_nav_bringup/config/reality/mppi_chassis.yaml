@@ -1,0 +1,46 @@
+controller_server:
+  ros__parameters:
+    odom_topic: odometry_fake
+    min_y_velocity_threshold: 0.001
+    FollowPath:
+      plugin: "goal_approach_controller::GoalApproachController"
+      inner_plugin: "nav2_mppi_controller::MPPIController"
+      approach_distance: 1.0
+      approach_velocity: 0.2
+      approach_transition_distance: 0.65
+      motion_model: Omni
+      model_dt: 0.05
+      time_steps: 30
+      batch_size: 600
+      iteration_count: 1
+      vx_max: 0.25
+      vx_min: -0.25
+      vy_max: 0.50
+      wz_max: 0.0
+      vx_std: 0.2
+      vy_std: 0.2
+      wz_std: 0.05
+      prune_distance: 2.5
+      transform_tolerance: 0.15
+      visualize: false
+      critics: [ConstraintCritic, CostCritic, GoalCritic, PathAlignCritic, PathFollowCritic]
+      CostCritic:
+        consider_footprint: false
+      PathAlignCritic:
+        # Allow alignment within the shorter 1.5 s prediction horizon at chassis speed.
+        offset_from_furthest: 6
+
+fake_vel_transform:
+  ros__parameters:
+    init_spin_speed: 0.0
+    spin_while_moving: true
+    always_spin: false
+    chassis_frame: base_footprint
+    chassis_joint_topic: serial/gimbal_joint_state
+    chassis_yaw_joint: gimbal_yaw_odom_joint
+    chassis_motion_topic: serial/robot_motion
+
+velocity_smoother:
+  ros__parameters:
+    max_velocity: [0.25, 0.50, 0.0]
+    min_velocity: [-0.25, -0.50, 0.0]

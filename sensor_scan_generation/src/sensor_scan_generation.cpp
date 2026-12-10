@@ -22,6 +22,8 @@
 namespace sensor_scan_generation
 {
 
+constexpr int64_t MAX_TF_LEAD_NS = 50000000;
+
 SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & options)
 : Node("sensor_scan_generation", options)
 {
@@ -47,6 +49,15 @@ SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & o
     [this](const std_msgs::msg::Float64::SharedPtr msg) { yaw_offset_ = msg->data; });
   pub_chassis_odometry_ = this->create_publisher<nav_msgs::msg::Odometry>("odometry", 2);
 
+  this->declare_parameter<double>("odom_publish_rate_hz", 50.0);
+  const double odom_rate = this->get_parameter("odom_publish_rate_hz").as_double();
+  if (odom_rate > 1.0) {
+    odom_pub_period_s_ = 1.0 / odom_rate;
+  }
+  odometry_only_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
+    "lidar_odometry", rclcpp::SensorDataQoS(),
+    std::bind(&SensorScanGenerationNode::odometryHandler, this, std::placeholders::_1));
+
   rmw_qos_profile_t qos_profile = {
     RMW_QOS_POLICY_HISTORY_KEEP_LAST,
     1,
@@ -69,25 +80,28 @@ SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & o
       std::placeholders::_2));
 }
 
-void SensorScanGenerationNode::laserCloudAndOdometryHandler(
-  const nav_msgs::msg::Odometry::ConstSharedPtr & odometry_msg,
-  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pcd_msg)
+void SensorScanGenerationNode::odometryHandler(
+  const nav_msgs::msg::Odometry::ConstSharedPtr & odometry_msg)
 {
+  const rclcpp::Time pose_stamp(odometry_msg->header.stamp);
+  if (has_odom_pub_ && (pose_stamp - last_odom_pub_stamp_).seconds() < odom_pub_period_s_) {
+    return;  // 节流到 odom_publish_rate_hz
+  }
+
   tf2::Transform tf_lidar_to_chassis;
+  tf2::Transform tf_lidar_to_robot_base;
   tf2::Transform tf_odom_to_chassis;
   tf2::Transform tf_odom_to_robot_base;
   tf2::Transform tf_odom_to_lidar;
-
   tf2::fromMsg(odometry_msg->pose.pose, tf_odom_to_lidar);
   if (
-    !getTransform(lidar_frame_, robot_base_frame_, pcd_msg->header.stamp, tf_lidar_to_robot_base_) ||
-    !getTransform(lidar_frame_, base_frame_, pcd_msg->header.stamp, tf_lidar_to_chassis))
+    !getTransform(lidar_frame_, robot_base_frame_, pose_stamp, tf_lidar_to_robot_base) ||
+    !getTransform(lidar_frame_, base_frame_, pose_stamp, tf_lidar_to_chassis))
   {
-    return;  // 不要用单位阵顶替，否则位姿会跳到原点
+    return;
   }
-
   tf_odom_to_chassis = tf_odom_to_lidar * tf_lidar_to_chassis;
-  tf_odom_to_robot_base = tf_odom_to_lidar * tf_lidar_to_robot_base_;
+  tf_odom_to_robot_base = tf_odom_to_lidar * tf_lidar_to_robot_base;
 
   if (std::fabs(yaw_offset_) > 1e-6) {
     tf2::Quaternion q_offset;
@@ -96,10 +110,21 @@ void SensorScanGenerationNode::laserCloudAndOdometryHandler(
     tf_odom_to_robot_base.setRotation(q_offset * tf_odom_to_robot_base.getRotation());
   }
 
-  publishTransform(
-    tf_odom_to_chassis, odometry_msg->header.frame_id, base_frame_, pcd_msg->header.stamp);
+  publishTransform(tf_odom_to_chassis, odometry_msg->header.frame_id, base_frame_, pose_stamp);
   publishOdometry(
-    tf_odom_to_robot_base, odometry_msg->header.frame_id, robot_base_frame_, pcd_msg->header.stamp);
+    tf_odom_to_robot_base, odometry_msg->header.frame_id, robot_base_frame_, pose_stamp);
+  last_odom_pub_stamp_ = pose_stamp;
+  has_odom_pub_ = true;
+}
+
+void SensorScanGenerationNode::laserCloudAndOdometryHandler(
+  const nav_msgs::msg::Odometry::ConstSharedPtr & odometry_msg,
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pcd_msg)
+{
+  // TF 与 /odometry 已由 odometryHandler 独立发布（不依赖扫描），
+  // 这里只负责把点云转换到雷达系发给下游，扫描卡顿不再影响里程计。
+  tf2::Transform tf_odom_to_lidar;
+  tf2::fromMsg(odometry_msg->pose.pose, tf_odom_to_lidar);
 
   sensor_msgs::msg::PointCloud2 out;
   pcl_ros::transformPointCloud(lidar_frame_, tf_odom_to_lidar.inverse(), *pcd_msg, out);
@@ -111,15 +136,24 @@ bool SensorScanGenerationNode::getTransform(
   tf2::Transform & out)
 {
   try {
-    auto transform_stamped = tf_buffer_->lookupTransform(
-      target_frame, source_frame, time, rclcpp::Duration::from_seconds(0.1));
+    const auto transform_stamped = tf_buffer_->lookupTransform(target_frame, source_frame, time);
     tf2::fromMsg(transform_stamped.transform, out);
     return true;
-  } catch (tf2::TransformException & ex) {
+  } catch (const tf2::TransformException & exact_error) {
+    // Hold the last joint transform only across a short forward gap.
+    try {
+      const auto latest = tf_buffer_->lookupTransform(
+        target_frame, source_frame, tf2::TimePointZero);
+      const auto lead = time.nanoseconds() - rclcpp::Time(latest.header.stamp).nanoseconds();
+      if (lead >= 0 && lead <= MAX_TF_LEAD_NS) {
+        tf2::fromMsg(latest.transform, out);
+        return true;
+      }
+    } catch (const tf2::TransformException &) {
+    }
     RCLCPP_WARN_THROTTLE(
-      this->get_logger(), *this->get_clock(), 2000,
-      "TF lookup %s->%s failed: %s. Skipping this cycle.", target_frame.c_str(),
-      source_frame.c_str(), ex.what());
+      get_logger(), *get_clock(), 2000, "TF lookup %s->%s failed: %s. Skipping this cycle.",
+      target_frame.c_str(), source_frame.c_str(), exact_error.what());
     return false;
   }
 }
@@ -151,15 +185,20 @@ void SensorScanGenerationNode::publishOdometry(
   out.pose.pose.position.z = origin.z();
   out.pose.pose.orientation = tf2::toMsg(transform.getRotation());
 
-  // 用消息时间戳做差分并设 dt 下限：原来用 steady_clock 差分，
-  // 消息成簇到达时 dt 极小，会把速度放大成几十 rad/s 的尖峰。
+  // Use measurement timestamps and admit samples exactly at the publish period.
   const double dt = has_previous_ ? (stamp - previous_stamp_).seconds() : 0.0;
 
-  if (has_previous_ && dt > 0.02 && dt < 1.0) {
-    const auto linear_velocity = (transform.getOrigin() - previous_transform_.getOrigin()) / dt;
+  if (has_previous_ && dt >= odom_pub_period_s_ && dt < 1.0) {
+    // Odometry pose is in the parent frame and twist is in the child frame.
+    const auto linear_velocity = tf2::quatRotate(
+      transform.getRotation().inverse(),
+      (transform.getOrigin() - previous_transform_.getOrigin()) / dt);
 
-    const tf2::Quaternion q_diff =
-      transform.getRotation() * previous_transform_.getRotation().inverse();
+    auto q_diff = previous_transform_.getRotation().inverse() * transform.getRotation();
+    if (q_diff.w() < 0.0) {
+      q_diff.setValue(-q_diff.x(), -q_diff.y(), -q_diff.z(), -q_diff.w());
+    }
+    q_diff.normalize();
     const auto angular_velocity = q_diff.getAxis() * q_diff.getAngle() / dt;
 
     out.twist.twist.linear.x = linear_velocity.x();

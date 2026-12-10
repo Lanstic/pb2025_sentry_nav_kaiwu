@@ -29,8 +29,10 @@
 #include "message_filters/synchronizer.h"
 #include "nav_msgs/msg/odometry.hpp"
 #include "sensor_msgs/msg/imu.hpp"
+#include "sensor_msgs/msg/joint_state.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "tf2/buffer_core.h"
 #include "tf2_ros/transform_broadcaster.h"
 
 namespace fake_vel_transform
@@ -49,6 +51,7 @@ private:
   void cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg);
   void cmdSpinCallback(example_interfaces::msg::Float32::SharedPtr msg);
   void imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg);
+  void chassisJointCallback(const sensor_msgs::msg::JointState::ConstSharedPtr msg);
   void spinKeepAliveCallback();
   void timerCallback();
   void publishTransform(const rclcpp::Time & stamp);
@@ -88,6 +91,16 @@ private:
   std::string input_cmd_vel_topic_;
   std::string imu_topic_;
   std::string output_cmd_vel_topic_;
+  std::string chassis_frame_;
+  std::string chassis_yaw_joint_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr chassis_joint_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr chassis_motion_sub_;
+  geometry_msgs::msg::Twist::ConstSharedPtr chassis_motion_;
+  std::chrono::steady_clock::time_point last_chassis_motion_received_{};
+  tf2::BufferCore chassis_joint_tf_;
+  int64_t last_chassis_joint_stamp_{0};
+  std::chrono::steady_clock::time_point last_chassis_joint_received_{};
+  double chassis_joint_yaw_{0.0};
   float spin_speed_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Time last_imu_stamp_{0, 0, RCL_ROS_TIME};

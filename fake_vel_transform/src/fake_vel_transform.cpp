@@ -14,7 +14,9 @@
 
 #include "fake_vel_transform/fake_vel_transform.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 #include "tf2/utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
@@ -26,8 +28,12 @@ constexpr double EPSILON = 1e-5;
 constexpr double CONTROLLER_TIMEOUT = 0.5;
 constexpr auto ODOMETRY_TIMEOUT = std::chrono::milliseconds(500);
 constexpr auto VELOCITY_TIMEOUT = std::chrono::milliseconds(250);
+constexpr auto CHASSIS_JOINT_TIMEOUT = std::chrono::milliseconds(300);
+// Match the short forward-gap tolerance in sensor_scan_generation.
+constexpr int64_t MAX_CHASSIS_TF_LEAD_NS = 50000000;
 constexpr int64_t ODOMETRY_WINDOW_NS = 250000000;
 constexpr int64_t ODOMETRY_MIN_WINDOW_NS = 120000000;
+constexpr auto CHASSIS_MOTION_TIMEOUT = std::chrono::milliseconds(100);
 
 FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
 : Node("fake_vel_transform", options)
@@ -62,6 +68,36 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
     std::bind(&FakeVelTransform::imuCallback, this, std::placeholders::_1));
 
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+
+  chassis_frame_ = declare_parameter<std::string>("chassis_frame", "");
+  if (!chassis_frame_.empty()) {
+    if (!spin_while_moving_ || always_spin_ || spin_speed_ != 0.0f ||
+      chassis_frame_ == robot_base_frame_ || chassis_frame_ == fake_robot_base_frame_)
+    {
+      throw std::invalid_argument(
+              "Chassis frame requires a distinct frame, odometry-gated commands and zero spin");
+    }
+    const auto joint_topic =
+      declare_parameter<std::string>("chassis_joint_topic", "serial/gimbal_joint_state");
+    chassis_yaw_joint_ =
+      declare_parameter<std::string>("chassis_yaw_joint", "gimbal_yaw_odom_joint");
+    chassis_joint_sub_ = create_subscription<sensor_msgs::msg::JointState>(
+      joint_topic, 10,
+      std::bind(&FakeVelTransform::chassisJointCallback, this, std::placeholders::_1));
+    const auto motion_topic = declare_parameter<std::string>("chassis_motion_topic", "");
+    if (!motion_topic.empty()) {
+      chassis_motion_sub_ = create_subscription<geometry_msgs::msg::Twist>(
+        motion_topic, rclcpp::SensorDataQoS().keep_last(1),
+        [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
+          if (std::isfinite(msg->linear.x) && std::isfinite(msg->linear.y)) {
+            chassis_motion_ = msg;
+            last_chassis_motion_received_ = std::chrono::steady_clock::now();
+          } else {
+            chassis_motion_.reset();
+          }
+        });
+    }
+  }
 
   cmd_vel_chassis_pub_ =
     this->create_publisher<geometry_msgs::msg::Twist>(output_cmd_vel_topic_, 1);
@@ -100,6 +136,9 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
 
 void FakeVelTransform::imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg)
 {
+  if (!chassis_frame_.empty()) {
+    return;
+  }
   const rclcpp::Time stamp(msg->header.stamp);
   if (imu_ready_) {
     const double dt = (stamp - last_imu_stamp_).seconds();
@@ -110,6 +149,37 @@ void FakeVelTransform::imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg)
   last_imu_stamp_ = stamp;
   last_imu_wall_ = std::chrono::steady_clock::now();
   imu_ready_ = true;
+}
+
+void FakeVelTransform::chassisJointCallback(const sensor_msgs::msg::JointState::ConstSharedPtr msg)
+{
+  const auto joint = std::find(msg->name.begin(), msg->name.end(), chassis_yaw_joint_);
+  const auto index = static_cast<size_t>(joint - msg->name.begin());
+  if (joint == msg->name.end() || index >= msg->position.size() ||
+    !std::isfinite(msg->position[index]))
+  {
+    last_chassis_joint_received_ = {};
+    return;
+  }
+
+  const auto stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
+  if (stamp <= last_chassis_joint_stamp_) {
+    return;
+  }
+  geometry_msgs::msg::TransformStamped transform;
+  transform.header.stamp = msg->header.stamp;
+  transform.header.frame_id = chassis_frame_;
+  transform.child_frame_id = robot_base_frame_;
+  tf2::Quaternion rotation;
+  const double yaw = msg->position[index];
+  rotation.setRPY(0.0, 0.0, yaw);
+  transform.transform.rotation = tf2::toMsg(rotation);
+  if (chassis_joint_tf_.setTransform(transform, get_name())) {
+    last_chassis_joint_stamp_ = stamp;
+    last_chassis_joint_received_ = std::chrono::steady_clock::now();
+    chassis_joint_yaw_ = yaw;
+    tf_broadcaster_->sendTransform(transform);
+  }
 }
 
 void FakeVelTransform::cmdSpinCallback(const example_interfaces::msg::Float32::SharedPtr msg)
@@ -138,7 +208,23 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
       const bool imu_fresh =
         last_imu_wall_ != std::chrono::steady_clock::time_point{} &&
         std::chrono::steady_clock::now() - last_imu_wall_ < std::chrono::milliseconds(300);
-      if (imu_fresh) {
+      if (!chassis_frame_.empty()) {
+        try {
+          const auto transform = chassis_joint_tf_.lookupTransform(
+            chassis_frame_, robot_base_frame_, tf2::TimePoint(std::chrono::nanoseconds(stamp)));
+          current_robot_base_angle_ = tf2::getYaw(transform.transform.rotation);
+        } catch (const tf2::TransformException & ex) {
+          const auto lead = stamp - last_chassis_joint_stamp_;
+          if (last_chassis_joint_received_ == std::chrono::steady_clock::time_point{} ||
+            lead <= 0 || lead > MAX_CHASSIS_TF_LEAD_NS)
+          {
+            RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 2000, "No chassis yaw at odometry time: %s", ex.what());
+            return;
+          }
+          current_robot_base_angle_ = chassis_joint_yaw_;
+        }
+      } else if (imu_fresh) {
         double err = yaw - current_robot_base_angle_;
         while (err > 3.141592653589793) err -= 6.283185307179586;
         while (err < -3.141592653589793) err += 6.283185307179586;
@@ -185,7 +271,13 @@ void FakeVelTransform::publishFakeOdometry(
 
   const auto & oldest = odometry_history_.front();
   const auto elapsed_ns = stamp - oldest.stamp;
-  if (elapsed_ns >= ODOMETRY_MIN_WINDOW_NS) {
+  // In chassis mode the fake frame is aligned with the wheel feedback axes.
+  if (chassis_motion_ &&
+    std::chrono::steady_clock::now() - last_chassis_motion_received_ <= CHASSIS_MOTION_TIMEOUT)
+  {
+    output.twist.twist.linear.x = chassis_motion_->linear.x;
+    output.twist.twist.linear.y = chassis_motion_->linear.y;
+  } else if (elapsed_ns >= ODOMETRY_MIN_WINDOW_NS) {
     const double seconds = elapsed_ns * 1e-9;
     const auto yaw = tf2::getYaw(fake_orientation);
     const double dx = position.x - oldest.x;
@@ -204,6 +296,8 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
     last_velocity_received_ = std::chrono::steady_clock::now();
     if (
       last_velocity_received_ - last_odometry_received_ > ODOMETRY_TIMEOUT ||
+      (!chassis_frame_.empty() &&
+      last_velocity_received_ - last_chassis_joint_received_ > CHASSIS_JOINT_TIMEOUT) ||
       !std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y))
     {
       fixed_motion_active_ = false;
@@ -211,7 +305,8 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
       return;
     }
 
-    const auto command = transformVelocity(msg, current_robot_base_angle_);
+    const auto command = transformVelocity(
+      msg, chassis_frame_.empty() ? current_robot_base_angle_ : chassis_joint_yaw_);
     fixed_motion_active_ = command.linear.x != 0.0 || command.linear.y != 0.0;
     cmd_vel_chassis_pub_->publish(command);
     return;
@@ -263,7 +358,8 @@ void FakeVelTransform::timerCallback()
     const auto now = std::chrono::steady_clock::now();
     const bool odometry_is_fresh = now - last_odometry_received_ <= ODOMETRY_TIMEOUT;
     if (fixed_motion_active_ && (!odometry_is_fresh ||
-      now - last_velocity_received_ > VELOCITY_TIMEOUT))
+      now - last_velocity_received_ > VELOCITY_TIMEOUT ||
+      (!chassis_frame_.empty() && now - last_chassis_joint_received_ > CHASSIS_JOINT_TIMEOUT)))
     {
       cmd_vel_chassis_pub_->publish(geometry_msgs::msg::Twist());
       fixed_motion_active_ = false;

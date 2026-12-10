@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -38,11 +39,16 @@ public:
       node, name + ".approach_distance", rclcpp::ParameterValue(1.5));
     nav2_util::declare_parameter_if_not_declared(
       node, name + ".approach_velocity", rclcpp::ParameterValue(0.2));
+    nav2_util::declare_parameter_if_not_declared(
+      node, name + ".approach_transition_distance", rclcpp::ParameterValue(0.0));
     node->get_parameter(name + ".inner_plugin", inner_plugin);
     node->get_parameter(name + ".approach_distance", approach_distance_);
     node->get_parameter(name + ".approach_velocity", approach_velocity_);
+    node->get_parameter(name + ".approach_transition_distance", approach_transition_distance_);
     if (!std::isfinite(approach_distance_) || approach_distance_ < 0.0 ||
       !std::isfinite(approach_velocity_) || approach_velocity_ <= 0.0 ||
+      !std::isfinite(approach_transition_distance_) || approach_transition_distance_ < 0.0 ||
+      approach_transition_distance_ > approach_distance_ ||
       inner_plugin == "goal_approach_controller::GoalApproachController")
     {
       throw nav2_core::PlannerException("Invalid GoalApproachController configuration");
@@ -53,8 +59,9 @@ public:
     inner_ = loader_->createUniqueInstance(inner_plugin);
     inner_->configure(parent, name, tf, costmap);
     RCLCPP_INFO(
-      node->get_logger(), "GoalApproachController wrapping %s; speed limit %.2f m/s within %.2f m",
-      inner_plugin.c_str(), approach_velocity_, approach_distance_);
+      node->get_logger(),
+      "GoalApproachController wrapping %s; approach %.2f m/s within %.2f m (transition %.2f m)",
+      inner_plugin.c_str(), approach_velocity_, approach_distance_, approach_transition_distance_);
   }
 
   void cleanup() override
@@ -102,7 +109,13 @@ public:
       goal_in_pose_frame.pose.position.x - pose.pose.position.x,
       goal_in_pose_frame.pose.position.y - pose.pose.position.y);
     if (distance < approach_distance_) {
-      limitApproachSpeed(cmd.twist, approach_velocity_);
+      double transition_fraction = 0.0;
+      if (approach_transition_distance_ > 0.0) {
+        const double full_limit_distance = approach_distance_ - approach_transition_distance_;
+        transition_fraction = std::clamp(
+          (distance - full_limit_distance) / approach_transition_distance_, 0.0, 1.0);
+      }
+      limitApproachSpeed(cmd.twist, approach_velocity_, transition_fraction);
     }
     return cmd;
   }
@@ -119,6 +132,7 @@ private:
   std::optional<geometry_msgs::msg::PoseStamped> goal_;
   double approach_distance_{1.5};
   double approach_velocity_{0.2};
+  double approach_transition_distance_{0.0};
 };
 
 }  // namespace goal_approach_controller
