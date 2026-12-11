@@ -49,6 +49,7 @@ class ChassisDrive(Node):
         self.declare_parameter('max_wz', 0.8)
         self.declare_parameter('spin_rate', 0.4)
         self.declare_parameter('heading_deadband', 0.05)
+        self.declare_parameter('max_total_wz', 1.5)
         self.declare_parameter('lookahead', 0.12)
         self.declare_parameter('input_cmd_topic', '/cmd_vel_raw')
         self.declare_parameter('output_cmd_topic', '/cmd_vel')
@@ -60,6 +61,7 @@ class ChassisDrive(Node):
         self.path = None
         self.path_t = None
         self.wz_out = 0.0
+        self.bad_input_logged = False
 
         self.buf = tf2_ros.Buffer()
         self.listener = tf2_ros.TransformListener(self.buf, self)
@@ -123,14 +125,34 @@ class ChassisDrive(Node):
         out = Twist()
         out.linear = self.cmd.linear
         out.angular = self.cmd.angular
+
+        # 输入卫生检查：实车出现过 /cmd_vel 上 92 rad/s 的异常报文，
+        # 这里对上游指令做有限性/幅值校验，异常一律按 0 处理，避免把车打飞。
+        wz_in = float(self.cmd.angular.z)
+        if not math.isfinite(wz_in) or abs(wz_in) > 5.0:
+            if not self.bad_input_logged:
+                self.get_logger().error(
+                    '上游 wz 异常(%.2f)，本轮按 0 处理' % wz_in)
+                self.bad_input_logged = True
+            wz_in = 0.0
+        else:
+            self.bad_input_logged = False
+
         mode = str(self.get_parameter('mode').value)
         wz = 0.0
         if mode == 'heading':
             wz = self.heading_wz()
         elif mode == 'spin':
             wz = float(self.get_parameter('spin_rate').value)
-        self.wz_out = wz
-        out.angular.z = out.angular.z + wz
+
+        total = wz_in + wz
+        # 总输出硬限幅（自转 + 导航叠加后也不允许超过 max_total_wz）
+        lim = float(self.get_parameter('max_total_wz').value)
+        if not math.isfinite(total):
+            total = 0.0
+        total = max(-lim, min(lim, total))
+        self.wz_out = total
+        out.angular.z = total
         self.pub.publish(out)
 
 
