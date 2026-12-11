@@ -38,7 +38,8 @@ class LidarAxisController(Node):
         self.declare_parameter('ff', 0.65)
         self.declare_parameter('kp', 5.0)
         self.declare_parameter('max_rate', 2.0)
-        self.declare_parameter('center_rate', 0.6)      # idle 时回正的最大角速度
+        self.declare_parameter('center_rate', 0.6)
+        self.declare_parameter('preaim_hold', 20.0)      # idle 时回正的最大角速度
         self.declare_parameter('center_enabled', True)  # idle 时是否自动回正
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
@@ -56,6 +57,8 @@ class LidarAxisController(Node):
         self.ref = None
         self.last_t = None
         self.new_path = False
+        self.last_theta = None
+        self.last_theta_t = None
 
         self.create_subscription(Path, self.get_parameter('path_topic').value, self.on_path, 10)
         self.create_subscription(JointState, '/serial/gimbal_joint_state', self.on_joint, 50)
@@ -143,10 +146,17 @@ class LidarAxisController(Node):
                 self.joint_cmd = self.imu_yaw if self.imu_yaw is not None else 0.0
             dt = 0.02 if self.last_t is None else max(1e-3, (now - self.last_t).nanoseconds * 1e-9)
             self.last_t = now
-            joint_now = wrap(axis - base_yaw - math.pi / 2.0)
-            rate = max(-1.0, min(1.0, 3.0 * joint_now))
             lim = float(self.get_parameter('center_rate').value)
-            rate = max(-lim, min(lim, -rate))
+            fresh_theta = (self.last_theta is not None and self.last_theta_t is not None and
+                           (now - self.last_theta_t).nanoseconds * 1e-9
+                           <= float(self.get_parameter('preaim_hold').value))
+            if fresh_theta:
+                # 预瞄：优先把光轴摆到「上一段路径切线」，这样下一段起步就基本对齐
+                rate = max(-lim, min(lim, 2.0 * wrap(self.last_theta - axis)))
+            else:
+                # 没有可用切线时才回正到正对车头（joint=0）
+                joint_now = wrap(axis - base_yaw - math.pi / 2.0)
+                rate = max(-lim, min(lim, -3.0 * joint_now))
             self.joint_cmd = wrap(self.joint_cmd + rate * dt)
             self.ref = None
             g = JointState()
@@ -162,6 +172,8 @@ class LidarAxisController(Node):
             # 预瞄：新路径一到达就把参考设成当前切线，让云台以最大速率提前转过去
             self.ref = theta
             self.new_path = False
+        self.last_theta = None
+        self.last_theta_t = None
             omega_ref = 0.0
         else:
             step = wrap(theta - self.ref) * (1.0 - math.exp(-dt / tau)) if tau > 0 else wrap(theta - self.ref)
@@ -171,6 +183,8 @@ class LidarAxisController(Node):
         if self.joint_cmd is None:
             self.joint_cmd = self.imu_yaw if self.imu_yaw is not None else 0.0
 
+        self.last_theta = theta
+        self.last_theta_t = now
         err = wrap(self.ref - axis)
         max_rate = float(self.get_parameter('max_rate').value)
         rate = float(self.get_parameter('kp').value) * err + float(self.get_parameter('ff').value) * omega_ref
