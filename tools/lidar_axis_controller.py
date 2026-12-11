@@ -34,6 +34,7 @@ class LidarAxisController(Node):
         super().__init__('lidar_axis_controller')
         self.declare_parameter('enabled', False)
         self.declare_parameter('target_mode', 'tangent')   # tangent: 跟路径切线 / goal: 指向终点
+        self.declare_parameter('goal_hold_radius', 0.5)   # 距终点小于此半径时方向无意义，锁住云台
         self.declare_parameter('lookahead', 0.12)
         self.declare_parameter('filter_tau', 0.10)
         self.declare_parameter('ff', 0.65)
@@ -161,7 +162,10 @@ class LidarAxisController(Node):
         theta = None
         if str(self.get_parameter('target_mode').value) == 'goal' and self.goal_xy is not None:
             # 指向终点：终点固定 -> 参考方向变化慢 -> 云台几乎不动，对 LIO 干扰最小
-            theta = math.atan2(self.goal_xy[1] - pos.y, self.goal_xy[0] - pos.x)
+            gdist = math.hypot(self.goal_xy[0] - pos.x, self.goal_xy[1] - pos.y)
+            if gdist > float(self.get_parameter('goal_hold_radius').value):
+                theta = math.atan2(self.goal_xy[1] - pos.y, self.goal_xy[0] - pos.x)
+            # 距终点过近时方向无意义 -> theta 保持 None，走下面的"锁住绝对角"分支
         if theta is None and not stale:
             theta = self.tangent(pos.x, pos.y)
         if theta is None:
