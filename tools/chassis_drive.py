@@ -48,6 +48,8 @@ class ChassisDrive(Node):
         self.declare_parameter('kp_heading', 1.5)
         self.declare_parameter('max_wz', 0.8)
         self.declare_parameter('spin_rate', 0.4)
+        self.declare_parameter('spin_when_moving_only', True)
+        self.declare_parameter('spin_move_threshold', 0.05)
         self.declare_parameter('heading_deadband', 0.05)
         self.declare_parameter('max_total_wz', 1.5)
         self.declare_parameter('input_timeout', 0.3)
@@ -194,7 +196,12 @@ class ChassisDrive(Node):
         if mode == 'heading':
             wz = self.heading_wz()
         elif mode == 'spin':
-            wz = float(self.get_parameter('spin_rate').value)
+            # 只在导航真的要走时才自转：
+            # SLAM 初始化必须静止，否则 point_lio 在旋转中建图会糊掉（实测扇形拖影）
+            moving = math.hypot(out.linear.x, out.linear.y) > float(
+                self.get_parameter('spin_move_threshold').value)
+            if moving or not bool(self.get_parameter('spin_when_moving_only').value):
+                wz = float(self.get_parameter('spin_rate').value)
 
         total = wz_in + wz
         # 总输出硬限幅（自转 + 导航叠加后也不允许超过 max_total_wz）
