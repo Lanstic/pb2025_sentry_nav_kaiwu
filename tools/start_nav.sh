@@ -71,7 +71,7 @@ setsid nohup python3 "$HOME/chassis_drive.py" --ros-args -p mode:=none \
   > /tmp/chassis_drive.log 2>&1 &
 
 # 光轴控制器（默认关闭；需要时 ros2 param set /lidar_axis_controller enabled true）
-setsid nohup python3 "$HOME/lidar_axis_controller.py" --ros-args -p enabled:=false \
+setsid nohup python3 "$HOME/lidar_axis_controller.py" --ros-args -p enabled:=true \
   > /tmp/lidar_axis.log 2>&1 &
 
 
@@ -83,7 +83,22 @@ for ((attempt=0; attempt<45; attempt++)); do
   fi
   if grep -qE '\[lifecycle_manager_slam\].*Managed nodes are active' /tmp/nav_stack.log &&
      grep -qE '\[lifecycle_manager_navigation\].*Managed nodes are active' /tmp/nav_stack.log; then
-    echo 'SLAM 和 Nav2 已激活。配置：chassis（12 月 10 日修正版），关闭持续自转。'
+    echo 'SLAM 和 Nav2 已激活。配置：chassis（12 月 10 日修正版）。'
+    # ---- 默认启用 C 方案：底盘自转 0.3 rad/s + 光轴跟路径切线 ----
+    # 先等栈激活再切换，避免启动瞬间车就开始转。
+    # 节点刚起来时 DDS 发现可能未完成，set 会静默失败 -> 循环读回校验
+    c_mode=''
+    for ((i=0; i<12; i++)); do
+      ros2 param set /chassis_drive mode spin > /dev/null 2>&1
+      c_mode=$(ros2 param get /chassis_drive mode 2>/dev/null | awk '{print $NF}')
+      [ "$c_mode" = "spin" ] && break
+      sleep 0.5
+    done
+    ros2 param set /chassis_drive spin_rate 0.3 > /dev/null 2>&1
+    sleep 1
+    echo 'C 方案已启用：底盘自转 0.3 rad/s + 云台光轴跟路径切线。'
+    echo '  关闭自转: ros2 param set /chassis_drive mode none'
+    echo '  关闭光轴: ros2 param set /lidar_axis_controller enabled false'
     echo '日志：/tmp/nav_driver.log、/tmp/nav_stack.log'
     exit 0
   fi
