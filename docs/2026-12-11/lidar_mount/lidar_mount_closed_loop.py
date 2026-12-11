@@ -22,6 +22,8 @@ APPROACH_TRANSITION = .65
 MOUNT_PERIOD = .02
 BASE_PERIOD = .05
 PREVIEW_SETTINGS = dict(lookahead=.12, smoothing_tau=.10, reference_feedforward=.65)
+BARE_YAW_INERTIA = .020
+ASSUMED_LOAD_FOOTPRINT = (.20, .10)
 
 
 def wrap(angle):
@@ -49,7 +51,7 @@ class Route:
 
 
 def settling_time(errors, start):
-    hold = round(.25 / STEP)
+    hold = round(.25 / STEP) + 1
     tail = errors[start:]
     if len(tail) < hold:
         return None
@@ -59,16 +61,20 @@ def settling_time(errors, start):
 
 
 def simulate(name, spin, delay=.02, mount_rate_limit=2.0, use_calibration=True,
-             lookahead=0., smoothing_tau=0., reference_feedforward=0.):
+             lookahead=0., smoothing_tau=0., reference_feedforward=0., start_at_spin=False,
+             yaw_inertia_ratio=1., path=None, replan_geometry=None):
     if name == 'replan':
         route = Route([[0., 0.], [3., 0.]])
-    else:
+    elif path is None:
         route = Route(scenario(name)[3][0])
+    else:
+        route = path
 
     position = route.points[0].copy()
     _, tangent = route.sample(0.)
     reference_yaw = tangent
-    chassis_angle = chassis_rate = 0.
+    chassis_angle = 0.
+    chassis_rate = spin if start_at_spin else 0.
     joint_angle = tangent - math.pi/2 + math.radians(10.)
     joint_rate = requested_joint_rate = 0.
     body_velocity = np.zeros(2)
@@ -86,7 +92,12 @@ def simulate(name, spin, delay=.02, mount_rate_limit=2.0, use_calibration=True,
     for index in range(round(28 / STEP)):
         elapsed = index * STEP
         if name == 'replan' and replan_at is None and elapsed >= 3.0:
+            if replan_geometry is not None:
+                # Carry the incoming path tangent across the plan switch in the offline bench.
+                _, incoming = route.sample(route.project(position)[0])
             route = Route([position, position + [0., 2.]])
+            if replan_geometry is not None:
+                route = replan_geometry(route, incoming)
             progress = 0.
             replan_at = elapsed
 
@@ -127,7 +138,7 @@ def simulate(name, spin, delay=.02, mount_rate_limit=2.0, use_calibration=True,
         actual_y_axis = chassis_angle + joint_angle + math.pi / 2
         samples.append((elapsed, wrap(actual_y_axis - true_tangent), cross_track, goal_distance,
                         chassis_rate, joint_rate, abs(requested_joint_rate) > mount_rate_limit,
-                        true_tangent, reference_yaw))
+                        true_tangent, reference_yaw, position[0], position[1], progress))
         if goal_distance < .07 and np.linalg.norm(body_velocity) < .10:
             if arrived_since is None:
                 arrived_since = elapsed
@@ -147,7 +158,8 @@ def simulate(name, spin, delay=.02, mount_rate_limit=2.0, use_calibration=True,
         chassis_angle += chassis_rate * STEP
 
         target_rate = np.clip(requested_joint_rate, -mount_rate_limit, mount_rate_limit)
-        joint_rate += STEP * np.clip((target_rate - joint_rate) / .08, -10., 10.)
+        unloaded_accel = np.clip((target_rate - joint_rate) / .08, -10., 10.)
+        joint_rate += STEP * (unloaded_accel / yaw_inertia_ratio)
         joint_angle += joint_rate * STEP
 
     rows = np.asarray(samples)
@@ -229,11 +241,75 @@ def plot_comparison(results, output):
     plt.close(fig)
 
 
+def fixture_inertia(mass, offset):
+    length, width = ASSUMED_LOAD_FOOTPRINT
+    about_center = mass * (length**2 + width**2) / 12
+    return BARE_YAW_INERTIA + about_center + mass * offset**2
+
+
+def simulate_load(inertia, spins, delays):
+    result = []
+    for delay in delays:
+        for spin in spins:
+            for route in ('straight', 'corner', 'replan'):
+                stats, rows = simulate(route, spin, delay=delay, start_at_spin=True,
+                                       yaw_inertia_ratio=inertia / BARE_YAW_INERTIA, **PREVIEW_SETTINGS)
+                if route == 'straight':
+                    stats['startup_recovery_s'] = settling_time(np.degrees(np.abs(rows[:, 1])), 0)
+                result.append(stats)
+    return result
+
+
+def run_load_cases(mass, output_dir):
+    inertias = {
+        'unloaded': BARE_YAW_INERTIA,
+        'centered': fixture_inertia(mass, 0.),
+        'offset_10cm': fixture_inertia(mass, .10),
+    }
+    cases = {}
+    for label, inertia in inertias.items():
+        cases[label] = {'total_yaw_inertia_kg_m2': inertia,
+                        'results': simulate_load(inertia, (-.50, .50), (.02,))}
+    result = {
+        'load_kg': mass,
+        'assumed_bare_yaw_inertia_kg_m2': BARE_YAW_INERTIA,
+        'assumed_footprint_m': ASSUMED_LOAD_FOOTPRINT,
+        'assumed_yaw_axis_to_com_m': .10,
+        'cases': cases,
+    }
+    payload = json.dumps(result, indent=2) + '\n'
+    (output_dir / 'load_inertia_results.json').write_text(payload)
+    print(payload, end='')
+
+
+def run_load_offset_study(mass, output_dir):
+    cases = []
+    for offset in (.10, .05, .025, 0.):
+        inertia = fixture_inertia(mass, offset)
+        cases.append({'offset_m': offset, 'total_yaw_inertia_kg_m2': inertia,
+                      'results': simulate_load(inertia, (-.50, .50), (.02, .05, .08))})
+    result = {'load_kg': mass, 'assumed_bare_yaw_inertia_kg_m2': BARE_YAW_INERTIA,
+              'assumed_footprint_m': ASSUMED_LOAD_FOOTPRINT, 'cases': cases}
+    (output_dir / 'load_offset_study.json').write_text(json.dumps(result, indent=2) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output_dir', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--load-kg', type=float, help='Run illustrative yaw inertia comparisons with this payload mass')
+    mode.add_argument('--load-offset-study', type=float, metavar='KG', help='Compare fixture payload offsets at low speed')
     args = parser.parse_args()
+    mass = args.load_kg if args.load_kg is not None else args.load_offset_study
+    if mass is not None and (not math.isfinite(mass) or mass <= 0.):
+        parser.error('load mass must be finite and positive')
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    if args.load_kg is not None:
+        run_load_cases(args.load_kg, args.output_dir)
+        return
+    if args.load_offset_study is not None:
+        run_load_offset_study(args.load_offset_study, args.output_dir)
+        return
 
     results = {}
     for name in ('straight', 'corner', 'replan'):

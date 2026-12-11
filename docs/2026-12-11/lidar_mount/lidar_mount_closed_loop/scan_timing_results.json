@@ -1,0 +1,67 @@
+{
+  "scan_period_s": 0.1,
+  "encoder_period_s": 0.02,
+  "radial_noise_sigma_m": 0.004,
+  "cases": {
+    "20": {
+      "fit_ms": 20.0,
+      "transport_delay_in_arrival_late_only_ms": 20,
+      "wall_error_p95_mm": {
+        "static": {
+          "on_time": 7.478,
+          "arrival_late_only": 7.478,
+          "whole_scan_center": 7.478,
+          "biased_clock": 7.478,
+          "calibrated_clock": 7.478,
+          "fixed_yaw_bias_1deg": 42.345
+        },
+        "clockwise": {
+          "on_time": 7.177,
+          "arrival_late_only": 7.177,
+          "whole_scan_center": 36.365,
+          "biased_clock": 21.769,
+          "calibrated_clock": 7.177,
+          "fixed_yaw_bias_1deg": 42.515
+        },
+        "counterclockwise": {
+          "on_time": 7.488,
+          "arrival_late_only": 7.488,
+          "whole_scan_center": 33.483,
+          "biased_clock": 20.409,
+          "calibrated_clock": 7.488,
+          "fixed_yaw_bias_1deg": 42.285
+        }
+      }
+    },
+    "80": {
+      "fit_ms": 80.0,
+      "transport_delay_in_arrival_late_only_ms": 80,
+      "wall_error_p95_mm": {
+        "static": {
+          "on_time": 7.478,
+          "arrival_late_only": 7.478,
+          "whole_scan_center": 7.478,
+          "biased_clock": 7.478,
+          "calibrated_clock": 7.478,
+          "fixed_yaw_bias_1deg": 42.345
+        },
+        "clockwise": {
+          "on_time": 7.177,
+          "arrival_late_only": 7.177,
+          "whole_scan_center": 36.365,
+          "biased_clock": 81.826,
+          "calibrated_clock": 7.177,
+          "fixed_yaw_bias_1deg": 42.515
+        },
+        "counterclockwise": {
+          "on_time": 7.488,
+          "arrival_late_only": 7.488,
+          "whole_scan_center": 33.483,
+          "biased_clock": 75.986,
+          "calibrated_clock": 7.488,
+          "fixed_yaw_bias_1deg": 42.285
+        }
+      }
+    }
+  }
+}

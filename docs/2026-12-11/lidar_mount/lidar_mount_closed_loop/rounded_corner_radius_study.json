@@ -1,0 +1,721 @@
+{
+  "loaded_mass_kg": 1.5,
+  "worst_recovery_limit_s": 0.04,
+  "selected": {
+    "radius_m": 0.25,
+    "last_radius_m": 0.12,
+    "uniform": false,
+    "runs": [
+      {
+        "spin_rad_s": -0.5,
+        "delay_s": 0.08,
+        "peak_active_tangent_deg": 13.588552989472985,
+        "peak_original_tangent_deg": 18.469420531594007,
+        "last_corner_time_s": 8.31,
+        "recovery_s": 0.01,
+        "peak_own_path_deviation_m": 0.045112909341527827,
+        "peak_original_path_deviation_m": 0.046883447524775745,
+        "target_error_m": 0.0012056916874305626,
+        "reached": true
+      },
+      {
+        "spin_rad_s": 0.5,
+        "delay_s": 0.08,
+        "peak_active_tangent_deg": 13.652826878658908,
+        "peak_original_tangent_deg": 20.52359796620294,
+        "last_corner_time_s": 8.2,
+        "recovery_s": 0.04,
+        "peak_own_path_deviation_m": 0.04324063200088772,
+        "peak_original_path_deviation_m": 0.04734757829443939,
+        "target_error_m": 0.0012063746391398793,
+        "reached": true
+      }
+    ]
+  },
+  "trials_80ms": [
+    {
+      "radius_m": 0.0,
+      "last_radius_m": 0.0,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 18.786234098960534,
+          "peak_original_tangent_deg": 18.786234098960534,
+          "last_corner_time_s": 8.32,
+          "recovery_s": 0.04,
+          "peak_own_path_deviation_m": 0.04663427080148452,
+          "peak_original_path_deviation_m": 0.04663427080148452,
+          "target_error_m": 0.0011887081960785565,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 20.322523266657583,
+          "peak_original_tangent_deg": 20.322523266657583,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.02,
+          "peak_own_path_deviation_m": 0.04628040860549393,
+          "peak_original_path_deviation_m": 0.04628040860549393,
+          "target_error_m": 0.001190360237256421,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.06,
+      "last_radius_m": 0.06,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 17.684806119570855,
+          "peak_original_tangent_deg": 18.853366230343017,
+          "last_corner_time_s": 8.32,
+          "recovery_s": 0.04,
+          "peak_own_path_deviation_m": 0.04642628847563332,
+          "peak_original_path_deviation_m": 0.046765053825737514,
+          "target_error_m": 0.0012117920568242115,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 18.25895761224798,
+          "peak_original_tangent_deg": 20.377845803786272,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.01,
+          "peak_own_path_deviation_m": 0.046312721398515576,
+          "peak_original_path_deviation_m": 0.046437240074144126,
+          "target_error_m": 0.0011892318784603067,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.07,
+      "last_radius_m": 0.07,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 17.11824557895961,
+          "peak_original_tangent_deg": 18.869596745520997,
+          "last_corner_time_s": 8.32,
+          "recovery_s": 0.04,
+          "peak_own_path_deviation_m": 0.04623301912951904,
+          "peak_original_path_deviation_m": 0.04679443217101614,
+          "target_error_m": 0.0012115869701927818,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 18.230729240605747,
+          "peak_original_tangent_deg": 20.385837851165338,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.02,
+          "peak_own_path_deviation_m": 0.046105541225609614,
+          "peak_original_path_deviation_m": 0.04647093516619058,
+          "target_error_m": 0.0011889775189131138,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.08,
+      "last_radius_m": 0.08,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 16.854728723202477,
+          "peak_original_tangent_deg": 18.881541073633663,
+          "last_corner_time_s": 8.32,
+          "recovery_s": 0.04,
+          "peak_own_path_deviation_m": 0.04600675767857238,
+          "peak_original_path_deviation_m": 0.04682469695412751,
+          "target_error_m": 0.0012113462415412634,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 17.594959320812695,
+          "peak_original_tangent_deg": 20.387280619125182,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.02,
+          "peak_own_path_deviation_m": 0.045882735572090945,
+          "peak_original_path_deviation_m": 0.046504479369363055,
+          "target_error_m": 0.0011886881341316837,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.09,
+      "last_radius_m": 0.09,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 16.165857857298658,
+          "peak_original_tangent_deg": 18.89151033697787,
+          "last_corner_time_s": 8.32,
+          "recovery_s": 0.0,
+          "peak_own_path_deviation_m": 0.0457736819187046,
+          "peak_original_path_deviation_m": 0.04685598574947751,
+          "target_error_m": 0.0012110780251768929,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 17.54031498624314,
+          "peak_original_tangent_deg": 20.386462542825836,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.03,
+          "peak_own_path_deviation_m": 0.045657171696548766,
+          "peak_original_path_deviation_m": 0.04653963096026262,
+          "target_error_m": 0.0011883687266123616,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.1,
+      "last_radius_m": 0.1,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 16.107225743107833,
+          "peak_original_tangent_deg": 18.900184337766593,
+          "last_corner_time_s": 8.32,
+          "recovery_s": 0.0,
+          "peak_own_path_deviation_m": 0.045561505903178076,
+          "peak_original_path_deviation_m": 0.0468909142122402,
+          "target_error_m": 0.0012107922252894776,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 16.85404971992667,
+          "peak_original_tangent_deg": 20.392362347873426,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.03,
+          "peak_own_path_deviation_m": 0.04550952629815012,
+          "peak_original_path_deviation_m": 0.046576672757156684,
+          "target_error_m": 0.0011879902684428447,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.11,
+      "last_radius_m": 0.11,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 15.383244724644081,
+          "peak_original_tangent_deg": 18.349738749443393,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.01,
+          "peak_own_path_deviation_m": 0.045343422508601315,
+          "peak_original_path_deviation_m": 0.046929377054098664,
+          "target_error_m": 0.0012104896394577788,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 16.782976905234346,
+          "peak_original_tangent_deg": 20.403149416172788,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.04,
+          "peak_own_path_deviation_m": 0.04534005846114769,
+          "peak_original_path_deviation_m": 0.0466153513154261,
+          "target_error_m": 0.0012116580139880594,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.12,
+      "last_radius_m": 0.12,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 15.32204660442522,
+          "peak_original_tangent_deg": 18.370974501514194,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.01,
+          "peak_own_path_deviation_m": 0.04512719931987008,
+          "peak_original_path_deviation_m": 0.04695706943085781,
+          "target_error_m": 0.0012101684072837592,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 16.191301415218636,
+          "peak_original_tangent_deg": 20.40829574528482,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.04,
+          "peak_own_path_deviation_m": 0.04515679805785868,
+          "peak_original_path_deviation_m": 0.046655382618655594,
+          "target_error_m": 0.0012112701737324798,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.125,
+      "last_radius_m": 0.125,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 15.056223116532085,
+          "peak_original_tangent_deg": 18.376374699689244,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.01,
+          "peak_own_path_deviation_m": 0.04502234438551981,
+          "peak_original_path_deviation_m": 0.04697103498456595,
+          "target_error_m": 0.0012099997843576292,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 16.00768755879192,
+          "peak_original_tangent_deg": 20.411962750861402,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.05,
+          "peak_own_path_deviation_m": 0.0450617734813106,
+          "peak_original_path_deviation_m": 0.04667581841913021,
+          "target_error_m": 0.0012110696516078514,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.15,
+      "last_radius_m": 0.15,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 13.931223787970202,
+          "peak_original_tangent_deg": 18.44795345805765,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.02,
+          "peak_own_path_deviation_m": 0.044496538677348596,
+          "peak_original_path_deviation_m": 0.04704792359054194,
+          "target_error_m": 0.001209088203850352,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 15.101861465494668,
+          "peak_original_tangent_deg": 20.40015611591718,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.07,
+          "peak_own_path_deviation_m": 0.0446364066208215,
+          "peak_original_path_deviation_m": 0.04678865007626415,
+          "target_error_m": 0.0012099517728316321,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.2,
+      "last_radius_m": 0.2,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 12.03947008200831,
+          "peak_original_tangent_deg": 18.57676750924838,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.05,
+          "peak_own_path_deviation_m": 0.043482356379229294,
+          "peak_original_path_deviation_m": 0.04722600435265906,
+          "target_error_m": 0.0012069121388591383,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 13.067234979486475,
+          "peak_original_tangent_deg": 20.30568851063638,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.13,
+          "peak_own_path_deviation_m": 0.04387901250662128,
+          "peak_original_path_deviation_m": 0.047050242947713344,
+          "target_error_m": 0.0012073793231609001,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.25,
+      "last_radius_m": 0.25,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 10.770845338966774,
+          "peak_original_tangent_deg": 18.656425325901687,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.11,
+          "peak_own_path_deviation_m": 0.04250779628505793,
+          "peak_original_path_deviation_m": 0.047433277240484795,
+          "target_error_m": 0.001204302672274547,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 10.616692381900345,
+          "peak_original_tangent_deg": 20.108286595260868,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.18,
+          "peak_own_path_deviation_m": 0.04324063200088772,
+          "peak_original_path_deviation_m": 0.04734757829443939,
+          "target_error_m": 0.0012043775929211087,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.27,
+      "last_radius_m": 0.27,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 10.439733477240082,
+          "peak_original_tangent_deg": 18.66694740010492,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.13,
+          "peak_own_path_deviation_m": 0.04212745133461117,
+          "peak_original_path_deviation_m": 0.04752486986849247,
+          "target_error_m": 0.0012031534187849815,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 9.765678981001157,
+          "peak_original_tangent_deg": 19.994550503035104,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.19,
+          "peak_own_path_deviation_m": 0.04304246703814364,
+          "peak_original_path_deviation_m": 0.047486916022743714,
+          "target_error_m": 0.0012030387789805372,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.28,
+      "last_radius_m": 0.28,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 10.136438850348933,
+          "peak_original_tangent_deg": 18.66767717771775,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.15,
+          "peak_own_path_deviation_m": 0.04194013826441798,
+          "peak_original_path_deviation_m": 0.047572469777648896,
+          "target_error_m": 0.0012025575722087512,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 9.181034600102528,
+          "peak_original_tangent_deg": 19.9389760766359,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.2,
+          "peak_own_path_deviation_m": 0.04294685395317535,
+          "peak_original_path_deviation_m": 0.047557780680308276,
+          "target_error_m": 0.00120235115852155,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.25,
+      "last_radius_m": 0.06,
+      "uniform": false,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 17.825363555396947,
+          "peak_original_tangent_deg": 18.405402650493336,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.05,
+          "peak_own_path_deviation_m": 0.046436556081879715,
+          "peak_original_path_deviation_m": 0.04671904335803573,
+          "target_error_m": 0.0012060533992829777,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 17.641671546614745,
+          "peak_original_tangent_deg": 20.531454222745126,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.01,
+          "peak_own_path_deviation_m": 0.04324063200088772,
+          "peak_original_path_deviation_m": 0.04734757829443939,
+          "target_error_m": 0.0012069465273227501,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.25,
+      "last_radius_m": 0.08,
+      "uniform": false,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 16.091451149570545,
+          "peak_original_tangent_deg": 18.415772298784788,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.05,
+          "peak_own_path_deviation_m": 0.045993446680586164,
+          "peak_original_path_deviation_m": 0.04676721121062427,
+          "target_error_m": 0.001205955099191534,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 16.468536709907085,
+          "peak_original_tangent_deg": 20.525796849989153,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.02,
+          "peak_own_path_deviation_m": 0.04324063200088772,
+          "peak_original_path_deviation_m": 0.04734757829443939,
+          "target_error_m": 0.0012067819327383675,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.25,
+      "last_radius_m": 0.1,
+      "uniform": false,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 14.980654640518775,
+          "peak_original_tangent_deg": 18.453729234569323,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.01,
+          "peak_own_path_deviation_m": 0.04554564157618339,
+          "peak_original_path_deviation_m": 0.04682050584489461,
+          "target_error_m": 0.0012058344879695257,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 14.777577553321205,
+          "peak_original_tangent_deg": 20.52758502392707,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.03,
+          "peak_own_path_deviation_m": 0.04324063200088772,
+          "peak_original_path_deviation_m": 0.04734757829443939,
+          "target_error_m": 0.0012065903089804252,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.25,
+      "last_radius_m": 0.12,
+      "uniform": false,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 13.588552989472985,
+          "peak_original_tangent_deg": 18.469420531594007,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.01,
+          "peak_own_path_deviation_m": 0.045112909341527827,
+          "peak_original_path_deviation_m": 0.046883447524775745,
+          "target_error_m": 0.0012056916874305626,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 13.652826878658908,
+          "peak_original_tangent_deg": 20.52359796620294,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.04,
+          "peak_own_path_deviation_m": 0.04324063200088772,
+          "peak_original_path_deviation_m": 0.04734757829443939,
+          "target_error_m": 0.0012063746391398793,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.25,
+      "last_radius_m": 0.15,
+      "uniform": false,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 11.760318446000648,
+          "peak_original_tangent_deg": 18.540105113706556,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.02,
+          "peak_own_path_deviation_m": 0.04448612736235698,
+          "peak_original_path_deviation_m": 0.04698830406719878,
+          "target_error_m": 0.0012054387569897839,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.08,
+          "peak_active_tangent_deg": 11.652797910960402,
+          "peak_original_tangent_deg": 20.48274620827174,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.07,
+          "peak_own_path_deviation_m": 0.04324063200088772,
+          "peak_original_path_deviation_m": 0.04734757829443939,
+          "target_error_m": 0.0012060022811907236,
+          "reached": true
+        }
+      ]
+    }
+  ],
+  "validation_20ms": [
+    {
+      "radius_m": 0.0,
+      "last_radius_m": 0.0,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.02,
+          "peak_active_tangent_deg": 19.27300690616998,
+          "peak_original_tangent_deg": 19.27300690616998,
+          "last_corner_time_s": 8.32,
+          "recovery_s": 0.1,
+          "peak_own_path_deviation_m": 0.04663427080148452,
+          "peak_original_path_deviation_m": 0.04663427080148452,
+          "target_error_m": 0.0011887081960785565,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.02,
+          "peak_active_tangent_deg": 20.074780782254567,
+          "peak_original_tangent_deg": 20.074780782254567,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.07,
+          "peak_own_path_deviation_m": 0.04628040860549393,
+          "peak_original_path_deviation_m": 0.04628040860549393,
+          "target_error_m": 0.001190360237256421,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.25,
+      "last_radius_m": 0.25,
+      "uniform": true,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.02,
+          "peak_active_tangent_deg": 11.574074472917765,
+          "peak_original_tangent_deg": 18.454207538489655,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.0,
+          "peak_own_path_deviation_m": 0.04250779628505793,
+          "peak_original_path_deviation_m": 0.047433277240484795,
+          "target_error_m": 0.001204302672274547,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.02,
+          "peak_active_tangent_deg": 11.874188997710839,
+          "peak_original_tangent_deg": 18.847912140665436,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.0,
+          "peak_own_path_deviation_m": 0.04324063200088772,
+          "peak_original_path_deviation_m": 0.04734757829443939,
+          "target_error_m": 0.0012043775929211087,
+          "reached": true
+        }
+      ]
+    },
+    {
+      "radius_m": 0.25,
+      "last_radius_m": 0.12,
+      "uniform": false,
+      "runs": [
+        {
+          "spin_rad_s": -0.5,
+          "delay_s": 0.02,
+          "peak_active_tangent_deg": 12.122710350978535,
+          "peak_original_tangent_deg": 18.454207538489655,
+          "last_corner_time_s": 8.31,
+          "recovery_s": 0.1,
+          "peak_own_path_deviation_m": 0.045112909341527827,
+          "peak_original_path_deviation_m": 0.046883447524775745,
+          "target_error_m": 0.0012056916874305626,
+          "reached": true
+        },
+        {
+          "spin_rad_s": 0.5,
+          "delay_s": 0.02,
+          "peak_active_tangent_deg": 12.259263403368081,
+          "peak_original_tangent_deg": 18.847912140665436,
+          "last_corner_time_s": 8.2,
+          "recovery_s": 0.0,
+          "peak_own_path_deviation_m": 0.04324063200088772,
+          "peak_original_path_deviation_m": 0.04734757829443939,
+          "target_error_m": 0.0012063746391398793,
+          "reached": true
+        }
+      ]
+    }
+  ]
+}
