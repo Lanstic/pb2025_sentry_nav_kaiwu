@@ -33,6 +33,7 @@ class LidarAxisController(Node):
     def __init__(self):
         super().__init__('lidar_axis_controller')
         self.declare_parameter('enabled', False)
+        self.declare_parameter('target_mode', 'tangent')   # tangent: 跟路径切线 / goal: 指向终点
         self.declare_parameter('lookahead', 0.12)
         self.declare_parameter('filter_tau', 0.10)
         self.declare_parameter('ff', 0.65)
@@ -59,8 +60,11 @@ class LidarAxisController(Node):
         self.new_path = False
         self.last_theta = None
         self.last_theta_t = None
+        self.goal_xy = None
 
         self.create_subscription(Path, self.get_parameter('path_topic').value, self.on_path, 10)
+        from geometry_msgs.msg import PoseStamped
+        self.create_subscription(PoseStamped, '/goal_pose', self.on_goal, 10)
         self.create_subscription(JointState, '/serial/gimbal_joint_state', self.on_joint, 50)
         self.pub = self.create_publisher(JointState, '/cmd_gimbal_joint', 10)
         self.create_timer(0.02, self.tick)
@@ -74,6 +78,12 @@ class LidarAxisController(Node):
                 self.new_path = True
             self.path = msg
             self.path_t = self.get_clock().now()
+
+    def on_goal(self, msg):
+        g = getattr(msg, 'pose', None)
+        if g is None:
+            return
+        self.goal_xy = (g.position.x, g.position.y)
 
     def on_joint(self, msg):
         j = dict(zip(msg.name, msg.position))
@@ -137,7 +147,12 @@ class LidarAxisController(Node):
         axis = wrap(base_yaw + self.joint_angle + math.pi / 2.0)
         axis = wrap(base_yaw + self.joint_angle + math.pi / 2.0)
         stale = (self.path is None) or ((now - self.path_t).nanoseconds * 1e-9 > 3.0)
-        theta = None if stale else self.tangent(pos.x, pos.y)
+        theta = None
+        if str(self.get_parameter('target_mode').value) == 'goal' and self.goal_xy is not None:
+            # 指向终点：终点固定 -> 参考方向变化慢 -> 云台几乎不动，对 LIO 干扰最小
+            theta = math.atan2(self.goal_xy[1] - pos.y, self.goal_xy[0] - pos.x)
+        if theta is None and not stale:
+            theta = self.tangent(pos.x, pos.y)
         if theta is None:
             # 空闲：慢速回正到「正对车头」(joint = 0)，让每段起步的初始偏差都小
             if not bool(self.get_parameter('center_enabled').value):
