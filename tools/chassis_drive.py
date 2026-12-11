@@ -50,6 +50,7 @@ class ChassisDrive(Node):
         self.declare_parameter('spin_rate', 0.4)
         self.declare_parameter('heading_deadband', 0.05)
         self.declare_parameter('max_total_wz', 1.5)
+        self.declare_parameter('input_timeout', 0.3)
         self.declare_parameter('lookahead', 0.12)
         self.declare_parameter('input_cmd_topic', '/cmd_vel_raw')
         self.declare_parameter('output_cmd_topic', '/cmd_vel')
@@ -58,6 +59,7 @@ class ChassisDrive(Node):
         self.declare_parameter('base_frame', 'base_footprint')
 
         self.cmd = Twist()
+        self.cmd_t = None
         self.path = None
         self.path_t = None
         self.wz_out = 0.0
@@ -78,6 +80,7 @@ class ChassisDrive(Node):
 
     def on_cmd(self, msg):
         self.cmd = msg
+        self.cmd_t = self.get_clock().now()
 
     def on_path(self, msg):
         if msg.poses:
@@ -123,13 +126,19 @@ class ChassisDrive(Node):
 
     def tick(self):
         out = Twist()
-        out.linear = self.cmd.linear
-        out.angular = self.cmd.angular
 
-        # 输入卫生检查：实车出现过 /cmd_vel 上 92 rad/s 的异常报文，
-        # 这里对上游指令做有限性/幅值校验，异常一律按 0 处理，避免把车打飞。
-        wz_in = float(self.cmd.angular.z)
-        if not math.isfinite(wz_in) or abs(wz_in) > 5.0:
+        # 输入卫生检查：
+        # 1) 上游超过 input_timeout 没消息就不能继续用旧值（实车出现过锁存一条
+        #    异常 wz≈1.2 后节点一直发 1.5 rad/s，车被持续打转）
+        # 2) 有限性/幅值校验，异常按 0
+        fresh = (self.cmd_t is not None and
+                 (self.get_clock().now() - self.cmd_t).nanoseconds * 1e-9
+                 <= float(self.get_parameter('input_timeout').value))
+        linear = self.cmd.linear if fresh else type(self.cmd.linear)()
+        wz_in = float(self.cmd.angular.z) if fresh else 0.0
+        if not fresh:
+            wz_in = 0.0
+        if not math.isfinite(wz_in) or abs(wz_in) > 2.0:
             if not self.bad_input_logged:
                 self.get_logger().error(
                     '上游 wz 异常(%.2f)，本轮按 0 处理' % wz_in)
@@ -137,6 +146,7 @@ class ChassisDrive(Node):
             wz_in = 0.0
         else:
             self.bad_input_logged = False
+        out.linear = linear
 
         mode = str(self.get_parameter('mode').value)
         wz = 0.0
