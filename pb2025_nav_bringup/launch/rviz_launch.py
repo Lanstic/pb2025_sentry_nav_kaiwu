@@ -61,12 +61,10 @@ def generate_launch_description():
         ],
     )
 
-    exit_event_handler = RegisterEventHandler(
-        event_handler=OnProcessExit(
-            target_action=start_rviz_cmd,
-            on_exit=EmitEvent(event=Shutdown(reason="rviz exited")),
-        ),
-    )
+    # 注意：这里原本注册了「RViz 退出 -> Shutdown 整个 launch」的事件处理器，
+    # 导致 RViz 崩溃或被手动关闭时，把 driver / point_lio / nav2 一起带走
+    # （实车表现为 driver、pointlio、container 同时消失，仿真侧 probe_launch_exit.py 已复现该机制）。
+    # 现在 RViz 单独退出只影响可视化自身。
 
     # Create the launch description and populate
     ld = LaunchDescription()
@@ -77,8 +75,5 @@ def generate_launch_description():
 
     # Add any conditioned actions
     ld.add_action(start_rviz_cmd)
-
-    # Add other nodes and processes we need
-    ld.add_action(exit_event_handler)
 
     return ld
