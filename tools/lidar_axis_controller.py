@@ -34,7 +34,10 @@ class LidarAxisController(Node):
         super().__init__('lidar_axis_controller')
         self.declare_parameter('enabled', False)
         self.declare_parameter('target_mode', 'tangent')   # tangent: 跟路径切线 / goal: 指向终点
-        self.declare_parameter('goal_hold_radius', 0.5)   # 距终点小于此半径时方向无意义，锁住云台
+        self.declare_parameter('goal_hold_radius', 0.5)
+        # 安全: 遥控器一有操作就让位，避免软件云台指令顶掉 RC（固件 300ms 超时后回落 RC）
+        self.declare_parameter('pause_on_joy', True)
+        self.declare_parameter('joy_release_sec', 5.0)   # 距终点小于此半径时方向无意义，锁住云台
         self.declare_parameter('lookahead', 0.12)
         self.declare_parameter('filter_tau', 0.10)
         self.declare_parameter('ff', 0.65)
@@ -65,10 +68,13 @@ class LidarAxisController(Node):
         self.last_theta = None
         self.last_theta_t = None
         self.goal_xy = None
+        self.joy_t = None
 
         self.create_subscription(Path, self.get_parameter('path_topic').value, self.on_path, 10)
         from geometry_msgs.msg import PoseStamped
         self.create_subscription(PoseStamped, '/goal_pose', self.on_goal, 10)
+        from sensor_msgs.msg import Joy
+        self.create_subscription(Joy, '/joy', self.on_joy, 10)
         self.create_subscription(JointState, '/serial/gimbal_joint_state', self.on_joint, 50)
         self.pub = self.create_publisher(JointState, '/cmd_gimbal_joint', 10)
         self.create_timer(0.02, self.tick)
@@ -82,6 +88,12 @@ class LidarAxisController(Node):
                 self.new_path = True
             self.path = msg
             self.path_t = self.get_clock().now()
+
+    def on_joy(self, msg):
+        # 任何按键或摇杆动作都视为操作者在接管
+        active = any(bool(b) for b in msg.buttons) or any(abs(float(a)) > 0.1 for a in msg.axes)
+        if active:
+            self.joy_t = self.get_clock().now()
 
     def on_goal(self, msg):
         g = getattr(msg, 'pose', None)
@@ -147,6 +159,16 @@ class LidarAxisController(Node):
             enabled = False
         if not enabled:
             return
+        # 遥控器接管期间完全静默：不发布云台指令，让固件 300ms 超时后回落 RC 控制。
+        # 这是安全兜底——操作者一动遥控器，软件就不能再顶掉他。
+        try:
+            if (bool(self.get_parameter('pause_on_joy').value)
+                    and self.joy_t is not None
+                    and (now - self.joy_t).nanoseconds * 1e-9
+                    < float(self.get_parameter('joy_release_sec').value)):
+                return
+        except Exception:
+            pass
 
         # 光轴世界朝向 = 底盘世界 yaw + 云台编码器关节角 + 90°
         # （front_mid360 的静态 TF 时间戳过旧，tf2 查不到，改用这个可靠组合）
