@@ -172,8 +172,6 @@ class LidarAxisController(Node):
             # 预瞄：新路径一到达就把参考设成当前切线，让云台以最大速率提前转过去
             self.ref = theta
             self.new_path = False
-        self.last_theta = None
-        self.last_theta_t = None
             omega_ref = 0.0
         else:
             step = wrap(theta - self.ref) * (1.0 - math.exp(-dt / tau)) if tau > 0 else wrap(theta - self.ref)
