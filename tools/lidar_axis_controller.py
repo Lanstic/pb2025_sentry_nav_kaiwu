@@ -154,7 +154,16 @@ class LidarAxisController(Node):
         if theta is None and not stale:
             theta = self.tangent(pos.x, pos.y)
         if theta is None:
-            # 空闲：慢速回正到「正对车头」(joint = 0)，让每段起步的初始偏差都小
+            # goal 模式下没有目标：保持当前绝对角，不要来回找（实测预对齐 P 环会振荡±20°）
+            if str(self.get_parameter('target_mode').value) == 'goal':
+                if self.joint_cmd is None:
+                    self.joint_cmd = self.imu_yaw if self.imu_yaw is not None else 0.0
+                g = JointState()
+                g.name = ['gimbal_pitch_joint', 'gimbal_yaw_joint']
+                g.position = [self.pitch, self.joint_cmd]
+                self.pub.publish(g)
+                return
+            # tangent 模式空闲：慢速回正到「正对车头」(joint = 0)
             if not bool(self.get_parameter('center_enabled').value):
                 return
             if self.joint_cmd is None:
