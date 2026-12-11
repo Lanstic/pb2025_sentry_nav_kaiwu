@@ -55,6 +55,14 @@ void LoamInterfaceNode::pointCloudCallback(const sensor_msgs::msg::PointCloud2::
 {
   // NOTE: Input point cloud message is based on the `lidar_odom`
   // Here we transform it to the REAL `odom` frame
+
+  // 外参（base_frame->lidar_frame）就绪前不要转发点云：
+  // 否则会用未校正的变换发出错误点云，且阻塞式等 TF 会把同一个 executor 里的
+  // 点云回调一起卡住（实车曾出现 /registered_scan 秒级积压）。
+  if (!base_frame_to_lidar_initialized_) {
+    return;
+  }
+
   auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
   pcl_ros::transformPointCloud(odom_frame_, tf_odom_to_lidar_odom_, *msg, *out);
   pcd_pub_->publish(*out);
@@ -66,14 +74,22 @@ void LoamInterfaceNode::odometryCallback(const nav_msgs::msg::Odometry::ConstSha
   // Here we transform it to the `odom` frame
   if (!base_frame_to_lidar_initialized_) {
     try {
+      // 非阻塞查询：外参是静态的，取最新值即可。
+      // 原来这里带 0.5 s 超时，而 odom 与点云在同一个 executor 里，
+      // 每次等不到 TF 都会把点云回调一起阻塞（实测单次最长 506 ms）。
       auto tf_stamped = tf_buffer_->lookupTransform(
-        base_frame_, lidar_frame_, msg->header.stamp, rclcpp::Duration::from_seconds(0.5));
+        base_frame_, lidar_frame_, tf2::TimePointZero);
       tf2::Transform tf_base_frame_to_lidar;
       tf2::fromMsg(tf_stamped.transform, tf_base_frame_to_lidar);
       tf_odom_to_lidar_odom_ = tf_base_frame_to_lidar;
       base_frame_to_lidar_initialized_ = true;
-    } catch (tf2::TransformException & ex) {
-      RCLCPP_WARN(this->get_logger(), "TF lookup failed: %s Retrying...", ex.what());
+      RCLCPP_INFO(
+        this->get_logger(), "Extrinsic %s->%s ready, start forwarding clouds",
+        base_frame_.c_str(), lidar_frame_.c_str());
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "Waiting for extrinsic %s->%s: %s", base_frame_.c_str(), lidar_frame_.c_str(), ex.what());
       return;
     }
   }
