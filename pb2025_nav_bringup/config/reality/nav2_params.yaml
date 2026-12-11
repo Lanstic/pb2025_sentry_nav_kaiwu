@@ -273,7 +273,7 @@ bt_navigator:
   ros__parameters:
     use_sim_time: False
     global_frame: map
-    robot_base_frame: gimbal_yaw_fake
+    robot_base_frame: base_footprint
     odom_topic: odometry
     bt_loop_duration: 10
     default_server_timeout: 100
@@ -389,7 +389,7 @@ local_costmap:
       update_frequency: 10.0
       publish_frequency: 5.0
       global_frame: odom
-      robot_base_frame: gimbal_yaw_fake
+      robot_base_frame: base_footprint
       rolling_window: true
       width: 5
       height: 5
@@ -429,7 +429,7 @@ local_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 4.0
-        inflation_radius: 0.7
+        inflation_radius: 0.85
       always_send_full_costmap: False
 
 global_costmap:
@@ -439,7 +439,7 @@ global_costmap:
       update_frequency: 5.0
       publish_frequency: 2.0
       global_frame: map
-      robot_base_frame: gimbal_yaw_fake
+      robot_base_frame: base_footprint
       robot_radius: 0.4
       resolution: 0.05
       track_unknown_space: true
@@ -477,7 +477,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 4.0
-        inflation_radius: 0.7
+        inflation_radius: 0.85
       always_send_full_costmap: False
 
 # The yaml_filename does not need to be specified since it going to be set by defaults in launch.
@@ -538,7 +538,7 @@ behavior_server:
       plugin: "nav2_behaviors/AssistedTeleop"
     local_frame: odom
     global_frame: map
-    robot_base_frame: gimbal_yaw_fake
+    robot_base_frame: base_footprint
     transform_tolerance: 0.1
     simulate_ahead_time: 2.0
     max_rotational_vel: 1.0
