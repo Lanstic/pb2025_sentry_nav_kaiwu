@@ -38,6 +38,7 @@ class LidarAxisController(Node):
         self.declare_parameter('filter_tau', 0.10)
         self.declare_parameter('ff', 0.65)
         self.declare_parameter('kp', 5.0)
+        self.declare_parameter('kd', 0.35)   # 关节角速度阻尼（等效 PD，抑制滞后引起的极限环）
         self.declare_parameter('max_rate', 2.0)
         self.declare_parameter('center_rate', 0.6)
         self.declare_parameter('preaim_hold', 20.0)      # idle 时回正的最大角速度
@@ -53,6 +54,8 @@ class LidarAxisController(Node):
         self.path_t = None
         self.imu_yaw = None
         self.joint_angle = None
+        self.joint_rate = 0.0
+        self.joint_t = None
         self.pitch = 0.3
         self.joint_cmd = None
         self.ref = None
@@ -90,7 +93,15 @@ class LidarAxisController(Node):
         if 'gimbal_yaw_joint' in j:
             self.imu_yaw = j['gimbal_yaw_joint']
         if 'gimbal_yaw_odom_joint' in j:
-            self.joint_angle = j['gimbal_yaw_odom_joint']
+            now = self.get_clock().now()
+            new = j['gimbal_yaw_odom_joint']
+            if self.joint_angle is not None and self.joint_t is not None:
+                dt = (now - self.joint_t).nanoseconds * 1e-9
+                if dt > 1e-4:
+                    inst = wrap(new - self.joint_angle) / dt
+                    self.joint_rate += (inst - self.joint_rate) * 0.3   # 低通
+            self.joint_angle = new
+            self.joint_t = now
         if 'gimbal_pitch_joint' in j:
             self.pitch = j['gimbal_pitch_joint']
 
@@ -176,11 +187,11 @@ class LidarAxisController(Node):
                            <= float(self.get_parameter('preaim_hold').value))
             if fresh_theta:
                 # 预瞄：优先把光轴摆到「上一段路径切线」，这样下一段起步就基本对齐
-                rate = max(-lim, min(lim, 2.0 * wrap(self.last_theta - axis)))
+                rate = max(-lim, min(lim, 2.0 * wrap(self.last_theta - axis) - 0.35 * self.joint_rate))
             else:
                 # 没有可用切线时才回正到正对车头（joint=0）
                 joint_now = wrap(axis - base_yaw - math.pi / 2.0)
-                rate = max(-lim, min(lim, -3.0 * joint_now))
+                rate = max(-lim, min(lim, -3.0 * joint_now - 0.35 * self.joint_rate))
             self.joint_cmd = wrap(self.joint_cmd + rate * dt)
             self.ref = None
             g = JointState()
@@ -209,7 +220,9 @@ class LidarAxisController(Node):
         self.last_theta_t = now
         err = wrap(self.ref - axis)
         max_rate = float(self.get_parameter('max_rate').value)
-        rate = float(self.get_parameter('kp').value) * err + float(self.get_parameter('ff').value) * omega_ref
+        rate = (float(self.get_parameter('kp').value) * err
+                + float(self.get_parameter('ff').value) * omega_ref
+                - float(self.get_parameter('kd').value) * self.joint_rate)
         rate = max(-max_rate, min(max_rate, rate))
         self.joint_cmd = wrap(self.joint_cmd + rate * dt)
 
