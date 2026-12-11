@@ -71,7 +71,7 @@ setsid nohup python3 "$HOME/chassis_drive.py" --ros-args -p mode:=none \
   > /tmp/chassis_drive.log 2>&1 &
 
 # 光轴控制器（默认关闭；需要时 ros2 param set /lidar_axis_controller enabled true）
-setsid nohup python3 "$HOME/lidar_axis_controller.py" --ros-args -p enabled:=true \
+setsid nohup python3 "$HOME/lidar_axis_controller.py" --ros-args -p enabled:=true -p target_mode:=goal \
   > /tmp/lidar_axis.log 2>&1 &
 
 
@@ -96,7 +96,7 @@ for ((attempt=0; attempt<45; attempt++)); do
     done
     ros2 param set /chassis_drive spin_rate 0.3 > /dev/null 2>&1
     sleep 1
-    echo 'C 方案已启用：底盘自转 0.3 rad/s + 云台光轴跟路径切线。'
+    echo 'C 方案已启用：底盘自转 0.3 rad/s + 云台光轴实时指向终点。'
     echo '  关闭自转: ros2 param set /chassis_drive mode none'
     echo '  关闭光轴: ros2 param set /lidar_axis_controller enabled false'
     echo '日志：/tmp/nav_driver.log、/tmp/nav_stack.log'
