@@ -66,7 +66,8 @@ point_lio:
       ivox_grid_resolution: 0.5
       gravity: [ 0.0, 0.0, -9.810 ]            # gravity to be aligned
       gravity_init: [ 0.0, 0.0, -9.810 ]       # preknown gravity in the first IMU body frame, use when imu_en is False or start from a non-stationary state
-      extrinsic_T: [ 0.0, 0.12, 0.4 ]
+      # Livox 驱动已对点云应用安装平移，IMU 方向由 imu_frame_rotator 对齐。
+      extrinsic_T: [ 0.0, 0.0, 0.0 ]
       extrinsic_R: [ 1.0, 0.0, 0.0,
                      0.0, 1.0, 0.0,
                      0.0, 0.0, 1.0 ]
