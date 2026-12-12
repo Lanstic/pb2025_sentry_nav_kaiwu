@@ -72,7 +72,8 @@ point_lio:
                      0.0, 0.0, 1.0 ]
 
     odometry:
-      publish_odometry_without_downsample: True
+      # 按雷达帧结束时间发布里程计，避免逐点更新占满 DDS 接收队列。
+      publish_odometry_without_downsample: False
 
     publish:
       path_en: False                                    # False: close the path output
