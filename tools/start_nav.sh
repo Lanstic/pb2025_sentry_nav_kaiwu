@@ -59,6 +59,13 @@ setsid nohup ros2 launch standard_robot_pp_ros2 standard_robot_pp_ros2.launch.py
 driver_pid=$!
 
 # chassis 配置发布动态底盘 TF 和雷达安装 TF。
+# 静态 TF：base_footprint -> gimbal_yaw
+# 本工作区缺 pb2025_robot_description 包，robot_state_publisher 起不来，
+# 这条 TF 必须手工补，否则 loam_interface 与代价地图全部超时、导航栈无法激活。
+setsid nohup ros2 run tf2_ros static_transform_publisher --x 0 --y 0 --z 0.20 \
+  --roll 0 --pitch 0 --yaw 0 --frame-id base_footprint --child-frame-id gimbal_yaw \
+  > /tmp/base_gimbal_tf.log 2>&1 &
+
 # 本体点云过滤（剔除车体自身点，避免代价地图出现障碍环）
 setsid nohup python3 "$HOME/pointcloud_self_filter.py" > /tmp/self_filter.log 2>&1 &
 
