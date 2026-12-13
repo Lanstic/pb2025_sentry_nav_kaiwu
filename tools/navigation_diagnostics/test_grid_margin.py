@@ -99,3 +99,6 @@ def test_only_chassis_slam_routes_global_layer(profile, slam, enabled):
         assert global_params['track_unknown_space']
         assert config['planner_server']['ros__parameters']['GridBased']['allow_unknown'] is False
         assert sum(isinstance(a, Node) for a in actions) == 2
+        for axis, size in [('x', 'width'), ('y', 'height')]:
+            assert global_params['origin_'+axis] == -global_params[size]/2
+            assert global_params[size] >= 2.

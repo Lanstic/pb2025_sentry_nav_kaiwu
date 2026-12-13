@@ -56,6 +56,8 @@ def select_mppi_params(context, config_dir):
         grid = params["global_costmap"]["global_costmap"]["ros__parameters"]
         grid["static_layer"]["map_topic"] = "<robot_namespace>/global_grid_input"
         grid["track_unknown_space"] = True
+        # Before the first /map, cover the SLAM start pose with unknown cells.
+        grid.update(width=5, height=5, origin_x=-2.5, origin_y=-2.5)
         params["planner_server"]["ros__parameters"]["GridBased"]["allow_unknown"] = False
 
     temporary = TemporaryDirectory(prefix="pb2025-mppi-")
