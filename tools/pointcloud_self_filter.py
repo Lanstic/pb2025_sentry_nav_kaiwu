@@ -5,13 +5,13 @@
 ----------------
 侧装雷达（420 mm，云台左侧）会扫到车体自身。原做法是抬高
 `pointcloud_to_laserscan` 的全局 min_height 来躲开身体，但那会连带丢掉
-低矮障碍物（围挡底座、地面杂物）。正确做法是只在"机器人本体圆柱"内剔除：
+低矮障碍物（围挡底座、地面杂物）。先按本体圆柱剔除车体点。
 
     圆柱：圆心 = base_footprint 在水平面的投影
           半径 R = 0.50 m
           高度 z ∈ [0.0, 1.0] m（相对地面，即 base_footprint 的 z）
 
-外部点（围挡墙面、距中心 > 0.5 m 的低矮物体）完整保留。
+圆柱外另按近场地面拟合过滤。与地面高度差在噪声带内的矮物仍有漏检风险。
 
 实现要点
 --------
@@ -21,6 +21,7 @@
 参数
 ----
     ~robot_radius  (0.50)  圆柱半径
+    ~filter_ground (True)  在平地测试场启用近场地面拟合，关闭后仅做本体过滤
     ~z_min/~z_max  (0.0/1.0)  相对地面的高度范围
     ~input_topic   (/registered_scan)
     ~output_topic  (/cloud_no_self)
@@ -34,12 +35,58 @@ from sensor_msgs.msg import PointCloud2
 import tf2_ros
 
 
+def ground_mask(x, y, z):
+    """Fit near-field floor in metres relative to the chassis. Fail closed."""
+    result = np.zeros(z.shape, dtype=bool)
+    r2 = x*x + y*y
+    candidates = np.flatnonzero((r2 > .5**2) & (r2 <= 2.**2) & (np.abs(z) < .025))
+    if len(candidates) < 20:
+        return result
+    # Bound the fit and the neighbourhood search even on dense scans.
+    sample = candidates[::max(1, (len(candidates)+255)//256)]
+    xy = np.column_stack((x[sample], y[sample])).astype(float)
+    design = np.column_stack((xy, np.ones(len(sample))))
+    heights = z[sample]
+    support = np.ones(len(sample), dtype=bool)
+    for _ in range(3):
+        if support.sum() < max(20, .65 * len(sample)):
+            return result
+        plane = np.linalg.lstsq(design[support], heights[support], rcond=None)[0]
+        support = np.abs(heights - design @ plane) <= .011
+    if (support.sum() < max(20, .65 * len(sample)) or
+            abs(np.median(heights[support])) > .012 or
+            np.hypot(*plane[:2]) > .045 or abs(plane[2]) > .022):
+        return result
+    anchors = xy[support]
+    if np.linalg.eigvalsh(np.cov(anchors.T))[0] < .015:
+        return result
+    for start in range(0, len(candidates), 256):
+        idx = candidates[start:start+256]
+        nearby = ((x[idx, None] - anchors[:, 0])**2 +
+                  (y[idx, None] - anchors[:, 1])**2 <= .40**2)
+        residual = z[idx] - (plane[0]*x[idx] + plane[1]*y[idx] + plane[2])
+        result[idx] = (nearby.sum(axis=1) >= 3) & (np.abs(residual) <= .014)
+    # Preserve the upper return on a step even if it fits the noisy floor.
+    # Check all neighbours, including those just outside the fit band.
+    low = np.flatnonzero((r2 <= 2.1**2) & (np.abs(z) < .06))
+    if len(low) > 1024:
+        return np.zeros_like(result)
+    possible = np.flatnonzero(result)
+    for start in range(0, len(possible), 128):
+        idx = possible[start:start+128]
+        close = ((x[idx, None] - x[low])**2 + (y[idx, None] - y[low])**2 <= .045**2)
+        upper = (z[idx, None] - z[low]) >= .009
+        result[idx] &= ~np.any(close & upper, axis=1)
+    return result
+
+
 class SelfFilter(Node):
     def __init__(self):
         super().__init__("pointcloud_self_filter")
         self.declare_parameter("input_topic", "/registered_scan")
         self.declare_parameter("output_topic", "/cloud_no_self")
         self.declare_parameter("robot_radius", 0.50)
+        self.declare_parameter("filter_ground", True)
         self.declare_parameter("z_min", 0.0)
         self.declare_parameter("z_max", 1.0)
         self.declare_parameter("map_frame", "odom")
@@ -108,9 +155,11 @@ class SelfFilter(Node):
         dz = z - cz
         inside = (r2 <= self.radius ** 2) & (dz >= self.z_min) & (dz <= self.z_max)
         keep = ~inside
+        if self.get_parameter("filter_ground").value:
+            keep &= ~ground_mask(x-cx, y-cy, dz)
 
         self.stats[0] += keep.size
-        self.stats[1] += int(inside.sum())
+        self.stats[1] += int((~keep).sum())
 
         idx = np.flatnonzero(keep)
         if idx.size == 0:
