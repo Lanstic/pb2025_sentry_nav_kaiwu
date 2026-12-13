@@ -59,6 +59,9 @@ setsid nohup ros2 launch standard_robot_pp_ros2 standard_robot_pp_ros2.launch.py
 driver_pid=$!
 
 # chassis 配置发布动态底盘 TF 和雷达安装 TF。
+# 本体点云过滤（剔除车体自身点，避免代价地图出现障碍环）
+setsid nohup python3 "$HOME/pointcloud_self_filter.py" > /tmp/self_filter.log 2>&1 &
+
 setsid nohup ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py \
   slam:=True use_mppi:=True mppi_profile:=chassis use_terrain:=False use_rviz:="$USE_RVIZ" \
   use_joy_teleop:=False use_respawn:=False > /tmp/nav_stack.log 2>&1 &
