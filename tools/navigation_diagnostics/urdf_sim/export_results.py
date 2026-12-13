@@ -8,13 +8,14 @@ import numpy as np
 from score import report
 
 
-def export(source, target):
+def export(source, target, groups=('final', 'check5', 'check130', 'hold')):
     legs, scenes = [], []
     target.mkdir(parents=True, exist_ok=True)
-    for group in ('final', 'check5', 'check130', 'hold'):
+    for group in groups:
         for path in sorted((source/group).glob('*/metrics.json')):
             run = json.loads(path.read_text())
             settings = dict(group=group, case=run['case'], scene=run['scene'],
+                            tolerance=run['active']['controller_server.general_goal_checker.xy_goal_tolerance'],
                             world_hold=run['world_hold'], seed=run['seed'], **run['levels'])
             results = run['results']
             for leg in results:
@@ -72,6 +73,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('source', type=Path)
     ap.add_argument('target', type=Path)
+    ap.add_argument('--groups', nargs='+', default=['final', 'check5', 'check130', 'hold'])
     args = ap.parse_args()
-    scenes, legs = export(args.source, args.target)
+    scenes, legs = export(args.source, args.target, args.groups)
     print(len(scenes), 'scenarios,', len(legs), 'legs')

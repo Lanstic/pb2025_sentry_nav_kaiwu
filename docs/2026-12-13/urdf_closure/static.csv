@@ -1,0 +1,5 @@
+window,min_height_m,feedback_n,feedback_abs_max,cmd_vel_publishers,odom_age_med_ms,odom_age_max_ms,scan_min_m,local_corridor_max,global_forward_0_to_0.8m_step_0.1m
+first/baseline.txt,-0.35,305,0.0,0,28.9087,138.6352,0.50197726,253,"[157, 166, 192, 211, 218, 255, 255, 255, 255]"
+first/static_cloud.txt,-0.35,275,0.0,0,32.3516,88.0158,0.50232458,253,"[157, 166, 192, 211, 218, 255, 255, 255, 255]"
+second.txt,0.03,270,0.0,0,28.2822,68.8906,1.96600604,0,"[-1, -1, -1, -1, -1, -1, -1, -1, -1]"
+after.txt,0.03,305,0.0,0,26.9904,47.4706,1.96458972,0,"[0, 255, 255, 255, 255, 255, 255, 255, 255]"

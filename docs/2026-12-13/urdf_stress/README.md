@@ -1,5 +1,7 @@
 # 2026-12-13 URDF 抗干扰闭环复测
 
+> 本页保留修正前基线。复现本页请使用 `ece1d1c`。最新结果见[修正与实车预检](../urdf_closure/README.md)。
+
 基线为 waypoint_test 的 3ae2fc0。仅在隔离检出中修改仿真工具及本记录。未连接实车，未修改生产继电器、启动参数、到点门槛和下位机。**现有平移限速在本次模型内有效，自转轨迹和噪声下的连续到点验收未通过。**
 
 [场景判定](scenarios.csv) · [逐段指标](legs.csv) · [仿真入口](../../../tools/navigation_diagnostics/urdf_sim/stress.py) · [上一轮模型与构建说明](../urdf_arrival/README.md)
