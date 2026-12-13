@@ -51,3 +51,51 @@ def test_invalid_input():
     grid.info.resolution = 0
     with pytest.raises(ValueError):
         pad_grid(grid)
+
+
+def test_static_snapshot_boundary():
+    src = fixture_grid(0.)
+    info = src.info
+    info.width, info.height = 199, 73
+    info.resolution = float(np.float32(.05))
+    info.origin.position.x, info.origin.position.y = -3.5494883463, -.0019747846
+    src.data = array('b', [-1]) * (199 * 73)
+    src.data[71:74] = array('b', [0, 100, -1])
+    y = -.0038757074
+    assert math.floor((y-info.origin.position.y)/info.resolution) == -1
+    padded = pad_grid(src)
+    assert y - padded.info.origin.position.y - .4 > .59
+    assert (padded.info.width, padded.info.height) == (239, 113)
+    assert padded.data[20*239+91:20*239+94] == array('b', [0, 100, -1])
+    assert padded.data[19*239+91] == -1
+
+
+@pytest.mark.parametrize('profile,slam,enabled', [
+    ('chassis', 'True', True), ('chassis', 'False', False), ('trial', 'true', False)])
+def test_only_chassis_slam_routes_global_layer(profile, slam, enabled):
+    from pathlib import Path
+    import runpy
+    import yaml
+    from launch import LaunchContext
+    from launch_ros.actions import Node
+
+    root = Path(__file__).resolve().parents[2] / 'pb2025_nav_bringup'
+    params = root / 'config/reality'
+    select = runpy.run_path(str(root / 'launch/rm_navigation_reality_launch.py'))['select_mppi_params']
+    ctx = LaunchContext()
+    ctx.launch_configurations.update(mppi_profile=profile, slam=slam, namespace='demo',
+                                     params_file=str(params / 'nav2_params.yaml'))
+    actions = select(ctx, params)
+    for action in actions:
+        if not isinstance(action, Node):
+            action.execute(ctx)
+    config = yaml.safe_load(Path(ctx.launch_configurations['params_file']).read_text())
+    global_params = config['global_costmap']['global_costmap']['ros__parameters']
+    local_params = config['local_costmap']['local_costmap']['ros__parameters']
+    assert 'map_topic' not in local_params['static_layer']
+    topic = global_params['static_layer'].get('map_topic')
+    assert topic == ('<robot_namespace>/global_grid_input' if enabled else None)
+    if enabled:
+        assert global_params['track_unknown_space']
+        assert config['planner_server']['ros__parameters']['GridBased']['allow_unknown'] is False
+        assert sum(isinstance(a, Node) for a in actions) == 2

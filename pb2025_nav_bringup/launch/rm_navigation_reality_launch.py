@@ -49,6 +49,15 @@ def select_mppi_params(context, config_dir):
     for node, configuration in overrides.items():
         params[node]["ros__parameters"].update(configuration["ros__parameters"])
 
+    pad_slam = profile == "chassis" and IfCondition(LaunchConfiguration("slam")).evaluate(context)
+    if pad_slam:
+        # Never route through the unobserved border. Keep the original SLAM map
+        # for saving and for the rolling local costmap.
+        grid = params["global_costmap"]["global_costmap"]["ros__parameters"]
+        grid["static_layer"]["map_topic"] = "<robot_namespace>/global_grid_input"
+        grid["track_unknown_space"] = True
+        params["planner_server"]["ros__parameters"]["GridBased"]["allow_unknown"] = False
+
     temporary = TemporaryDirectory(prefix="pb2025-mppi-")
     merged = Path(temporary.name) / "nav2_params.yaml"
     merged.write_text(yaml.safe_dump(params, sort_keys=False))
@@ -70,6 +79,13 @@ def select_mppi_params(context, config_dir):
                 ],
             )
         )
+    if pad_slam:
+        actions.append(Node(
+            package="pb2025_nav_bringup",
+            executable="grid_margin.py",
+            namespace=LaunchConfiguration("namespace"),
+            output="screen",
+        ))
     return actions
 
 

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Add unknown cells to the global costmap input without changing SLAM's map."""
 from array import array
 from copy import deepcopy
