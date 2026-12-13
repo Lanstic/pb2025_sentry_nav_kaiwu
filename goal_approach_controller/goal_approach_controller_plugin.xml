@@ -7,4 +7,9 @@
       通过pluginlib动态加载内部控制器（如MPPI），对外透明代理所有接口。
     </description>
   </class>
+  <class name="goal_approach_controller::ExactGoalPlanner"
+         type="goal_approach_controller::ExactGoalPlanner"
+         base_class_type="nav2_core::GlobalPlanner">
+    <description>Retain the requested XY goal within a safe Theta* terminal cell.</description>
+  </class>
 </library>

@@ -123,7 +123,7 @@ def run(args, faults):
                         'chassis_drive.max_linear_speed': .30,
                         'chassis_drive.linear_command_scale': .70,
                         'chassis_drive.max_total_wz': 1.5,
-                        'controller_server.general_goal_checker.xy_goal_tolerance': .055}
+                        'controller_server.general_goal_checker.xy_goal_tolerance': .035}
             if faults.spin:
                 expected['chassis_drive.spin_rate'] = faults.spin
             if any(active[key] != value for key, value in expected.items()):
