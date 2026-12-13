@@ -3,6 +3,8 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pytest
+from rclpy.executors import ExternalShutdownException
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pointcloud_self_filter import ground_mask
@@ -45,3 +47,22 @@ def test_nearby_vertical_edge_overrides_floor_fit():
     pair = np.array([[.10, .11], [.75, .75], [-.007, .013]])
     mask = ground_mask(*np.hstack([points, pair]))
     assert not mask[-1]
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, ExternalShutdownException])
+def test_shutdown_after_signal_is_idempotent(monkeypatch, exc):
+    import pointcloud_self_filter as module
+    import rclpy
+    from types import SimpleNamespace
+
+    destroyed = []
+    monkeypatch.setattr(module, 'SelfFilter',
+                        lambda: SimpleNamespace(destroy_node=lambda: destroyed.append(True)))
+
+    def already_stopped(node):
+        rclpy.shutdown()
+        raise exc
+
+    monkeypatch.setattr(rclpy, 'spin', already_stopped)
+    module.main()
+    assert destroyed == [True]
