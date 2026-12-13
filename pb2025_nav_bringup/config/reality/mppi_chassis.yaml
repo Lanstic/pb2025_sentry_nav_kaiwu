@@ -10,12 +10,12 @@ controller_server:
       approach_transition_distance: 0.65
       motion_model: Omni
       model_dt: 0.05
-      time_steps: 30
-      batch_size: 600
+      time_steps: 25
+      batch_size: 300
       iteration_count: 1
-      vx_max: 0.60
-      vx_min: -0.60
-      vy_max: 0.60
+      vx_max: 0.30
+      vx_min: -0.30
+      vy_max: 0.30
       wz_max: 0.0
       vx_std: 0.4
       vy_std: 0.4
@@ -47,16 +47,16 @@ fake_vel_transform:
 
 velocity_smoother:
   ros__parameters:
-    max_velocity: [0.60, 0.60, 0.0]
-    min_velocity: [-0.60, -0.60, 0.0]
+    max_velocity: [0.30, 0.30, 0.0]
+    min_velocity: [-0.30, -0.30, 0.0]
     # 2.0 m/s^2 -> 0.6 m/s 用时 0.3 s，避免近墙测试时猛加减速
-    max_accel: [2.0, 2.0, 0.0]
-    max_decel: [-2.0, -2.0, 0.0]
+    max_accel: [0.8, 0.8, 0.0]
+    max_decel: [-0.8, -0.8, 0.0]
 
 # 自救/恢复动作（spin/backup）—— 800mm 车体下原 1.0 rad/s 太剧烈，收敛一档
 behavior_server:
   ros__parameters:
-    max_rotational_vel: 0.6
-    min_rotational_vel: 0.30
-    rotational_acc_lim: 1.5
+    max_rotational_vel: 0.30
+    min_rotational_vel: 0.15
+    rotational_acc_lim: 0.8
     simulate_ahead_time: 3.0
