@@ -94,11 +94,12 @@ for ((attempt=0; attempt<45; attempt++)); do
       [ "$c_mode" = "spin" ] && break
       sleep 0.5
     done
-    ros2 param set /chassis_drive spin_rate 0.3 > /dev/null 2>&1
+    ros2 param set /chassis_drive spin_rate 0.15 > /dev/null 2>&1
+    ros2 param set /chassis_drive max_linear_speed 0.40 > /dev/null 2>&1
     sleep 1
-    echo 'C 方案已启用：底盘自转 0.3 rad/s + 云台光轴实时指向终点。'
+    echo 'C 方案已启用：底盘自转 0.15 rad/s + 云台光轴实时指向终点（低速 0.3 m/s 档）。'
     echo '  关闭自转: ros2 param set /chassis_drive mode none'
-    echo '  关闭光轴: ros2 param set /lidar_axis_controller enabled false'
+    echo '  停光轴  : ros2 param set /lidar_axis_controller enabled false'
     echo '日志：/tmp/nav_driver.log、/tmp/nav_stack.log'
     exit 0
   fi
