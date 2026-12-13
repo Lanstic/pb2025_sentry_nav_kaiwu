@@ -1,0 +1,7 @@
+run,limit_m,frames,front_5deg_hits,min_front_m,unknown_body,body_cells,unknown_swept,swept_cells
+ready1,10,125,0,10.287,83,202,211,458
+ready1,18,125,174,10.287,83,202,211,458
+ready2,10,108,0,10.281,86,201,214,457
+ready2,18,108,139,10.281,86,201,214,457
+ready3,10,108,0,10.301,88,201,216,457
+ready3,18,108,140,10.301,88,201,216,457

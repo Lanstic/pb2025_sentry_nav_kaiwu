@@ -1,0 +1,7 @@
+run,range_m,map_count,body_cells,body_unknown,swept_cells,swept_unknown,swept_occupied
+ready1,10.0,2,201,142,457,319,0
+ready1,18.0,2,201,139,457,304,0
+ready2,10.0,2,200,101,456,276,0
+ready2,18.0,2,200,100,456,273,0
+ready3,10.0,2,202,147,458,315,0
+ready3,18.0,2,202,145,458,308,0

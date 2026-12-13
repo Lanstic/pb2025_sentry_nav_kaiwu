@@ -1,0 +1,10 @@
+sample,frames,original_wh,padded_wh,pad_identical,footprint_lower_margin_m,raw_unknown_under_body,raw_cells_under_body,occupied_r1.5,local_corridor_peak,global_corridor_peak,odom_max_age_ms,odom_gap_ms,scan_max_age_ms,bounds_warnings,missing_center,cmd_publishers,processes_clean,processes_died,filter_exit
+baseline,109,261x34,301x74,True,1.3675,145,201,14,253,255,67.88,64.69,132.62,0,0,0,10,1,1
+ground1,74,264x84,304x124,True,1.4315,147,198,0,0,255,92.08,75.69,110.5,0,0,0,10,1,1
+ground2,111,260x89,300x129,True,1.6223,140,201,0,0,255,61.6,69.56,165.78,0,0,0,10,1,1
+final1,71,258x83,298x123,True,1.457,108,204,28,253,255,95.51,107.97,206.41,0,0,0,21,0,0
+final2,118,249x90,289x130,True,1.2453,95,201,56,253,255,229.72,129.03,232.87,0,0,0,21,0,0
+trace1,95,257x52,297x92,True,1.4304,125,199,29,253,255,109.81,90.35,160.1,0,0,0,21,0,0
+ready1,125,247x62,287x102,True,1.4042,119,202,0,0,255,294.86,69.94,295.3,0,1,0,21,0,0
+ready2,108,247x71,287x111,True,1.4168,106,200,0,0,255,330.63,158.77,355.25,0,0,0,21,0,0
+ready3,108,172x77,212x117,True,0.6013,16,102,0,0,255,271.48,159.66,314.28,0,1,0,21,0,0
