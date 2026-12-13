@@ -115,10 +115,17 @@ def generate_launch_description():
         "log_level", default_value="info", description="log level"
     )
 
+    declare_use_terrain_cmd = DeclareLaunchArgument(
+        "use_terrain", default_value="False",
+        description="Enable terrain_analysis / terrain_analysis_ext (flat-floor tests can disable to save CPU)"
+    )
+    use_terrain = LaunchConfiguration("use_terrain")
+
     start_terrain_analysis_cmd = Node(
         package="terrain_analysis",
         executable="terrainAnalysis",
         name="terrain_analysis",
+        condition=IfCondition(use_terrain),
         output="screen",
         respawn=use_respawn,
         respawn_delay=2.0,
@@ -130,6 +137,7 @@ def generate_launch_description():
         package="terrain_analysis_ext",
         executable="terrainAnalysisExt",
         name="terrain_analysis_ext",
+        condition=IfCondition(use_terrain),
         output="screen",
         respawn=use_respawn,
         respawn_delay=2.0,
@@ -373,6 +381,7 @@ def generate_launch_description():
     ld.add_action(declare_container_name_cmd)
     ld.add_action(declare_use_respawn_cmd)
     ld.add_action(declare_log_level_cmd)
+    ld.add_action(declare_use_terrain_cmd)
     # Add the actions to launch all of the navigation nodes
     ld.add_action(start_terrain_analysis_cmd)
     ld.add_action(start_terrain_analysis_ext_cmd)

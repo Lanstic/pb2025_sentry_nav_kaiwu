@@ -60,7 +60,7 @@ driver_pid=$!
 
 # chassis 配置发布动态底盘 TF 和雷达安装 TF。
 setsid nohup ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py \
-  slam:=True use_mppi:=True mppi_profile:=chassis use_rviz:="$USE_RVIZ" \
+  slam:=True use_mppi:=True mppi_profile:=chassis use_terrain:=False use_rviz:="$USE_RVIZ" \
   use_joy_teleop:=False use_respawn:=False > /tmp/nav_stack.log 2>&1 &
 nav_pid=$!
 
