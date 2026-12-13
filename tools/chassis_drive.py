@@ -20,6 +20,7 @@
   heading_deadband: 朝向误差死区（默认 0.05 rad ≈ 3°）
 """
 import math
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -50,8 +51,14 @@ class ChassisDrive(Node):
         self.declare_parameter('spin_rate', 0.4)
         self.declare_parameter('spin_when_moving_only', True)
         self.declare_parameter('spin_move_threshold', 0.05)
+        # 抗抖动：自转启动/停止都加迟滞，并对输出做斜率限制
+        self.declare_parameter('spin_start_delay', 0.30)
+        self.declare_parameter('spin_stop_delay', 1.00)
+        self.declare_parameter('spin_slew_rate', 1.5)
         self.declare_parameter('heading_deadband', 0.05)
         self.declare_parameter('max_total_wz', 1.5)
+        # 线速度硬限幅：MPPI 的 vx/vy 各自的限值可合成 sqrt(2) 倍，实车出现 |v|≈1.0 越界
+        self.declare_parameter('max_linear_speed', 0.70)
         self.declare_parameter('input_timeout', 0.3)
         self.declare_parameter('world_hold', True)
         self.declare_parameter('lookahead', 0.12)
@@ -60,19 +67,31 @@ class ChassisDrive(Node):
         self.declare_parameter('path_topic', '/plan')
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'base_footprint')
+        # 底盘 yaw 直接由关节消息算：chassis = gimbal_yaw_joint(IMU) - gimbal_yaw_odom_joint(编码器)
+        # 好处：50 Hz、无 TF 延迟（TF 在本机常滞后 150~300 ms），且与固件内部定义一致
+        self.declare_parameter('joint_topic', '/serial/gimbal_joint_state')
+        self.declare_parameter('use_joint_yaw', True)
 
         self.cmd = Twist()
         self.cmd_t = None
         self.cmd_world = None      # 世界系线速度（底盘旋转时保持不变）
         self.yaw_now = None
+        self.yaw_from_joint = False
         self.path = None
         self.path_t = None
         self.wz_out = 0.0
         self.bad_input_logged = False
+        self.spin_latch = False
+        self.spin_t = None          # 本轮 moving/still 起始时间
+        self.wz_spin = 0.0          # 斜率限制后的自转输出
+        self.tick_t = None
 
         self.buf = tf2_ros.Buffer()
         self.listener = tf2_ros.TransformListener(self.buf, self)
         self.create_timer(0.02, self.update_yaw)
+        from sensor_msgs.msg import JointState
+        self.create_subscription(
+            JointState, self.get_parameter('joint_topic').value, self.on_joint, 50)
 
         q = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(
@@ -95,7 +114,19 @@ class ChassisDrive(Node):
             self.cmd_world = (msg.linear.x * c - msg.linear.y * s_,
                               msg.linear.x * s_ + msg.linear.y * c)
 
+    def on_joint(self, msg):
+        if not bool(self.get_parameter('use_joint_yaw').value):
+            return
+        names = list(msg.name)
+        if 'gimbal_yaw_joint' in names and 'gimbal_yaw_odom_joint' in names:
+            ins = msg.position[names.index('gimbal_yaw_joint')]
+            rel = msg.position[names.index('gimbal_yaw_odom_joint')]
+            self.yaw_now = wrap(ins - rel)
+            self.yaw_from_joint = True
+
     def update_yaw(self):
+        if self.yaw_from_joint:
+            return
         try:
             t = self.buf.lookup_transform(
                 self.get_parameter('map_frame').value,
@@ -196,12 +227,39 @@ class ChassisDrive(Node):
         if mode == 'heading':
             wz = self.heading_wz()
         elif mode == 'spin':
-            # 只在导航真的要走时才自转：
-            # SLAM 初始化必须静止，否则 point_lio 在旋转中建图会糊掉（实测扇形拖影）
+            # 只在导航真的要走时才自转；但必须抗抖动：
+            # 无 TF / 规划失败时控制器输出会在 0 与非零间高频跳变，
+            # 直接跟随会让底盘自转变成方波 -> 实车表现为"抽搐"。
+            now_t = time.time()
+            dt = 0.02 if self.tick_t is None else min(max(now_t - self.tick_t, 0.0), 0.1)
+            self.tick_t = now_t
             moving = math.hypot(out.linear.x, out.linear.y) > float(
                 self.get_parameter('spin_move_threshold').value)
-            if moving or not bool(self.get_parameter('spin_when_moving_only').value):
-                wz = float(self.get_parameter('spin_rate').value)
+            if not bool(self.get_parameter('spin_when_moving_only').value):
+                self.spin_latch = True
+            else:
+                if moving:
+                    if self.spin_t is None or not self.spin_latch:
+                        if self.spin_t is None:
+                            self.spin_t = now_t
+                        if now_t - self.spin_t >= float(self.get_parameter('spin_start_delay').value):
+                            self.spin_latch = True
+                            self.spin_t = now_t
+                            self.get_logger().info('spin latch ON')
+                else:
+                    if self.spin_latch:
+                        if self.spin_t is None:
+                            self.spin_t = now_t
+                        if now_t - self.spin_t >= float(self.get_parameter('spin_stop_delay').value):
+                            self.spin_latch = False
+                            self.spin_t = now_t
+                            self.get_logger().info('spin latch OFF')
+                    else:
+                        self.spin_t = None
+            target = float(self.get_parameter('spin_rate').value) if self.spin_latch else 0.0
+            slew = float(self.get_parameter('spin_slew_rate').value) * dt
+            self.wz_spin += max(-slew, min(slew, target - self.wz_spin))
+            wz = self.wz_spin
 
         total = wz_in + wz
         # 总输出硬限幅（自转 + 导航叠加后也不允许超过 max_total_wz）
@@ -210,6 +268,13 @@ class ChassisDrive(Node):
             total = 0.0
         total = max(-lim, min(lim, total))
         self.wz_out = total
+        # 线速度合成硬限幅
+        vmag = math.hypot(out.linear.x, out.linear.y)
+        vmax = float(self.get_parameter('max_linear_speed').value)
+        if vmag > vmax and vmag > 1e-6:
+            k = vmax / vmag
+            out.linear.x *= k
+            out.linear.y *= k
         out.angular.z = total
         self.pub.publish(out)
 
