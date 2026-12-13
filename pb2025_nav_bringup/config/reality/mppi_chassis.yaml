@@ -2,6 +2,12 @@ controller_server:
   ros__parameters:
     odom_topic: odometry_fake
     min_y_velocity_threshold: 0.001
+    # This profile replaces the complete checker block during the shallow merge.
+    general_goal_checker:
+      plugin: "nav2_controller::SimpleGoalChecker"
+      stateful: true
+      xy_goal_tolerance: 0.055
+      yaw_goal_tolerance: 6.28
     FollowPath:
       plugin: "goal_approach_controller::GoalApproachController"
       inner_plugin: "nav2_mppi_controller::MPPIController"

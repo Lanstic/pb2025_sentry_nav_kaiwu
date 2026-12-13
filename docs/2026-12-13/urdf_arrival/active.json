@@ -1,0 +1,15 @@
+{
+  "controller_server.FollowPath.vx_max": 0.3,
+  "controller_server.FollowPath.vy_max": 0.3,
+  "controller_server.general_goal_checker.xy_goal_tolerance": 0.055,
+  "velocity_smoother.max_velocity": [
+    0.3,
+    0.3,
+    0.0
+  ],
+  "fake_vel_transform.input_cmd_vel_topic": "cmd_vel_controller",
+  "fake_vel_transform.output_cmd_vel_topic": "/cmd_vel_raw",
+  "chassis_drive.max_linear_speed": 0.3,
+  "chassis_drive.linear_command_scale": 0.7,
+  "chassis_drive.mode": "none"
+}

@@ -30,6 +30,16 @@ from nav_msgs.msg import Path
 import tf2_ros
 
 
+def limit_xy(x, y, max_speed, scale):
+    """Limit planar norm in m/s, then convert once to command units."""
+    speed = math.hypot(x, y)
+    if not (math.isfinite(speed) and math.isfinite(max_speed) and max_speed > 0
+            and 0 < scale <= 1 and speed > 0):
+        return 0., 0.
+    k = scale * min(1., max_speed / speed)
+    return x * k, y * k
+
+
 def wrap(a):
     while a > math.pi:
         a -= 2.0 * math.pi
@@ -59,6 +69,7 @@ class ChassisDrive(Node):
         self.declare_parameter('max_total_wz', 1.5)
         # 线速度硬限幅：MPPI 的 vx/vy 各自的限值可合成 sqrt(2) 倍，实车出现 |v|≈1.0 越界
         self.declare_parameter('max_linear_speed', 0.70)
+        self.declare_parameter('linear_command_scale', 1.0)
         self.declare_parameter('input_timeout', 0.3)
         # fake_vel_transform 已经按关节角补偿了自转；继电器再做一次会双重补偿，
         # 实测 C 模式下会导致轨迹画圈（绕行比 6.97 -> 1.10）
@@ -271,12 +282,10 @@ class ChassisDrive(Node):
         total = max(-lim, min(lim, total))
         self.wz_out = total
         # 线速度合成硬限幅
-        vmag = math.hypot(out.linear.x, out.linear.y)
-        vmax = float(self.get_parameter('max_linear_speed').value)
-        if vmag > vmax and vmag > 1e-6:
-            k = vmax / vmag
-            out.linear.x *= k
-            out.linear.y *= k
+        out.linear.x, out.linear.y = limit_xy(
+            out.linear.x, out.linear.y,
+            float(self.get_parameter('max_linear_speed').value),
+            float(self.get_parameter('linear_command_scale').value))
         out.angular.z = total
         self.pub.publish(out)
 
@@ -289,7 +298,7 @@ def main():
     except KeyboardInterrupt:
         pass
     node.destroy_node()
-    rclpy.shutdown()
+    rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

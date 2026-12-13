@@ -77,7 +77,10 @@ nav_pid=$!
 # 速度继电器：配置里 fake_vel_transform 输出到 /cmd_vel_raw，
 # 必须由本节点转发到 /cmd_vel，否则导航驱不动底盘。
 # 运行时切换模式: ros2 param set /chassis_drive mode spin|heading|none
+# ad96f5a: cap planar speed before converting to legacy wheel command units.
+# Remove the conversion if wheel commands are normalized in the firmware.
 setsid nohup python3 "$HOME/chassis_drive.py" --ros-args -p mode:=none \
+  -p max_linear_speed:=0.30 -p linear_command_scale:=0.70 \
   > /tmp/chassis_drive.log 2>&1 &
 
 # 光轴控制器（默认关闭；需要时 ros2 param set /lidar_axis_controller enabled true）
@@ -105,7 +108,6 @@ for ((attempt=0; attempt<45; attempt++)); do
       sleep 0.5
     done
     ros2 param set /chassis_drive spin_rate 0.15 > /dev/null 2>&1
-    ros2 param set /chassis_drive max_linear_speed 0.40 > /dev/null 2>&1
     sleep 1
     echo 'C 方案已启用：底盘自转 0.15 rad/s + 云台光轴实时指向终点（低速 0.3 m/s 档）。'
     echo '  关闭自转: ros2 param set /chassis_drive mode none'
