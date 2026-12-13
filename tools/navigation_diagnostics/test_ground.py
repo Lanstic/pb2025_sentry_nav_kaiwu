@@ -87,3 +87,16 @@ def test_supported_radial_floor_bias():
     z[11] += .009
     mask = ground_mask(r*np.cos(a), r*np.sin(a), z)
     assert mask[11]
+
+
+def test_initial_scan_waits_for_center_transform():
+    from pointcloud_self_filter import SelfFilter
+    from types import SimpleNamespace as Obj
+    published = []
+    node = Obj(robot_center=lambda *_: None, pub=Obj(publish=published.append),
+               get_logger=lambda: Obj(warning=lambda *args, **kwargs: None))
+    msg = Obj(header=Obj(stamp=0, frame_id='odom'), width=1, height=1, point_step=12,
+              fields=[Obj(name=k, offset=i*4) for i, k in enumerate('xyz')],
+              data=bytes(12))
+    SelfFilter.on_cloud(node, msg)
+    assert not published

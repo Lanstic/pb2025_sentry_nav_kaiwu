@@ -159,7 +159,9 @@ class SelfFilter(Node):
 
         c = self.robot_center(msg.header.frame_id, msg.header.stamp)
         if c is None:
-            self.pub.publish(msg)
+            # SLAM can retain its first scan until the chassis moves. Never
+            # seed it with raw returns while the mounting TF is unavailable.
+            self.get_logger().warning("Missing chassis TF, skipping scan", throttle_duration_sec=2.)
             return
         cx, cy, cz = c
 
