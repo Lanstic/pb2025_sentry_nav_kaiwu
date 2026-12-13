@@ -88,7 +88,7 @@ def ground_mask(x, y, z):
         upper = (z[idx, None] - z[low]) >= .009
         # A compact top can occlude the floor completely and bias the fit.
         # Keep dense patches even without a lower return at the same xy.
-        result[idx] &= close.sum(axis=1) < 6
+        result[idx] &= close.sum(axis=1) < 3
         result[idx] &= ~np.any(close & upper, axis=1)
     return result
 
