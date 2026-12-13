@@ -60,7 +60,9 @@ class ChassisDrive(Node):
         # 线速度硬限幅：MPPI 的 vx/vy 各自的限值可合成 sqrt(2) 倍，实车出现 |v|≈1.0 越界
         self.declare_parameter('max_linear_speed', 0.70)
         self.declare_parameter('input_timeout', 0.3)
-        self.declare_parameter('world_hold', True)
+        # fake_vel_transform 已经按关节角补偿了自转；继电器再做一次会双重补偿，
+        # 实测 C 模式下会导致轨迹画圈（绕行比 6.97 -> 1.10）
+        self.declare_parameter('world_hold', False)
         self.declare_parameter('lookahead', 0.12)
         self.declare_parameter('input_cmd_topic', '/cmd_vel_raw')
         self.declare_parameter('output_cmd_topic', '/cmd_vel')
