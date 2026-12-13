@@ -57,3 +57,28 @@ def test_model_if_present(tmp_path):
     response = np.linalg.pinv(projection) @ np.sign(projection[:, :2])
     assert np.linalg.norm(response[:2], ord=2) == pytest.approx(math.sqrt(2), abs=.001)
     assert np.linalg.norm(response[:2], ord=2) * .70 < 1.
+
+
+@pytest.mark.parametrize('hold,yaw_at_command,yaw,expected', [
+    (False, .3, math.pi/2, (.14, 0.)),
+    (True, .3, .3, (.14, 0.)),
+    (True, 0., math.pi/2, (0., -.14)),
+    (True, None, math.pi/2, (.14, 0.)),
+])
+def test_body_velocity_conversion(hold, yaw_at_command, yaw, expected):
+    from types import SimpleNamespace
+    from chassis_drive import ChassisDrive, Twist
+    from rclpy.time import Time
+
+    values = dict(world_hold=hold, input_timeout=.3, max_total_wz=1.5, mode='none',
+                  max_linear_speed=.3, linear_command_scale=.7)
+    sent = []
+    node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: Time()),
+                           get_parameter=lambda k: SimpleNamespace(value=values[k]),
+                           yaw_now=yaw_at_command, pub=SimpleNamespace(publish=sent.append))
+    msg = Twist()
+    msg.linear.x = .2
+    ChassisDrive.on_cmd(node, msg)
+    node.yaw_now = yaw
+    ChassisDrive.tick(node)
+    assert (sent[0].linear.x, sent[0].linear.y) == pytest.approx(expected)

@@ -205,26 +205,20 @@ class ChassisDrive(Node):
         fresh = (self.cmd_t is not None and
                  (self.get_clock().now() - self.cmd_t).nanoseconds * 1e-9
                  <= float(self.get_parameter('input_timeout').value))
-        wx, wy = 0.0, 0.0
         wz_in = 0.0
         if fresh:
             wz_in = float(self.cmd.angular.z)
-            # 世界系保持：用收到指令时的 yaw 把机体速度转成世界速度，再用当前 yaw
-            # 转回机体系。底盘旋转（自转/朝向控制）就不会把世界速度方向带偏。
+            # 只对已转换到世界系的缓存指令执行逆旋转。
+            # 上游输入已在底盘系，关闭保持或缺少配对航向时直接使用原向量。
             if (bool(self.get_parameter('world_hold').value)
                     and self.cmd_world is not None and self.yaw_now is not None):
                 wx, wy = self.cmd_world
+                c, s_ = math.cos(self.yaw_now), math.sin(self.yaw_now)
+                out.linear.x = wx * c + wy * s_
+                out.linear.y = -wx * s_ + wy * c
             else:
-                wx = float(self.cmd.linear.x)
-                wy = float(self.cmd.linear.y)
-
-        if self.yaw_now is not None and (wx or wy):
-            c, s_ = math.cos(self.yaw_now), math.sin(self.yaw_now)
-            out.linear.x = wx * c + wy * s_
-            out.linear.y = -wx * s_ + wy * c
-        else:
-            out.linear.x = wx
-            out.linear.y = wy
+                out.linear.x = float(self.cmd.linear.x)
+                out.linear.y = float(self.cmd.linear.y)
 
         if not math.isfinite(wz_in) or abs(wz_in) > 2.0:
             if not self.bad_input_logged:
