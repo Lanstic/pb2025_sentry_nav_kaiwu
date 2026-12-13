@@ -66,3 +66,13 @@ def test_shutdown_after_signal_is_idempotent(monkeypatch, exc):
     monkeypatch.setattr(rclpy, 'spin', already_stopped)
     module.main()
     assert destroyed == [True]
+
+
+def test_compact_low_object_with_occluded_floor():
+    # A low flat top may bias a fitted plane even when the support is broad.
+    x, y, z = floor()
+    outside = (np.abs(x) > .06) | (np.abs(y-.8) > .06)
+    bx, by = np.meshgrid(np.linspace(-.04, .04, 5), np.linspace(.76, .84, 5))
+    top = np.vstack([bx.ravel(), by.ravel(), np.full(25, .012)])
+    mask = ground_mask(*np.hstack([np.vstack((x, y, z))[:, outside], top]))
+    assert not mask[-25:].any()
