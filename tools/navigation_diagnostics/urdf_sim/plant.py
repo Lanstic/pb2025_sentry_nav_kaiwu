@@ -15,7 +15,7 @@ from tf2_ros import TransformBroadcaster, StaticTransformBroadcaster
 class Plant(Node):
     topics = ['cmd_vel_controller', 'cmd_vel_nav2_result', 'cmd_vel_raw', 'cmd_vel']
 
-    def __init__(self, model, gain):
+    def __init__(self, model, gain, *, blocks=()):
         super().__init__('omni_plant')
         self.gain = gain
         self.projection, self.radii = geometry(model)
@@ -44,12 +44,15 @@ class Plant(Node):
         grid.header.frame_id = 'map'
         grid.header.stamp = self.get_clock().now().to_msg()
         grid.info.origin.position.x = -6.
-        grid.info.origin.position.y = 2.
+        grid.info.origin.position.y = -6. if blocks else 2.
         grid.info.origin.orientation.w = 1.
         grid.info.resolution = .05
         grid.info.width = grid.info.height = 240
         data = np.zeros((240, 240), dtype=np.int8)
         data[[0, -1], :] = data[:, [0, -1]] = 100
+        for block in blocks:
+            x0, y0, x1, y1 = (round((v+6.)/.05) for v in block)
+            data[y0:y1, x0:x1] = 100
         grid.data = data.flatten().tolist()
         self.grid.publish(grid)
         self.commands = {topic: np.zeros(3) for topic in self.topics}
@@ -108,11 +111,14 @@ class Plant(Node):
         p.orientation.z = math.sin(self.pos[2]/2)
         p.orientation.w = math.cos(self.pos[2]/2)
         od.twist.twist = self.twist()
-        self.odom.publish(od)
         tf = TransformStamped()
         tf.header = od.header
         tf.child_frame_id = 'base_footprint'
         tf.transform.translation.x = p.position.x
         tf.transform.translation.y = p.position.y
         tf.transform.rotation = p.orientation
+        self.publish_pose(od, tf)
+
+    def publish_pose(self, od, tf):
+        self.odom.publish(od)
         self.tf.sendTransform(tf)

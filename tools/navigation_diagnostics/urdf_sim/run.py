@@ -134,15 +134,24 @@ def settings(n):
                               'general_goal_checker.xy_goal_tolerance'],
         'velocity_smoother': ['max_velocity'],
         'fake_vel_transform': ['input_cmd_vel_topic', 'output_cmd_vel_topic'],
-        'chassis_drive': ['max_linear_speed', 'linear_command_scale', 'mode'],
+        'chassis_drive': ['max_linear_speed', 'linear_command_scale', 'mode', 'world_hold',
+                          'spin_rate', 'max_total_wz'],
     }.items():
         client = n.create_client(GetParameters, node+'/get_parameters')
         if not client.wait_for_service(timeout_sec=2.):
             raise RuntimeError(node+' parameters unavailable')
-        future = client.call_async(GetParameters.Request(names=names))
-        rclpy.spin_until_future_complete(n, future, timeout_sec=2.)
+        # A freshly discovered DDS service may lose the initial response.
+        # Retry only the read, before any goal has been submitted.
+        for _ in range(2):
+            future = client.call_async(GetParameters.Request(names=names))
+            rclpy.spin_until_future_complete(n, future, timeout_sec=2.)
+            if future.done() and future.result() is not None:
+                break
+            future.cancel()
+        else:
+            raise RuntimeError(node+' parameter read timed out')
         for name, param in zip(names, future.result().values):
-            value = {3: param.double_value, 4: param.string_value,
+            value = {1: param.bool_value, 3: param.double_value, 4: param.string_value,
                      8: list(param.double_array_value)}[param.type]
             actual[node+'.'+name] = value
     return actual

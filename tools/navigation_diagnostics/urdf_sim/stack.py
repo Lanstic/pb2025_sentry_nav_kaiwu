@@ -33,13 +33,26 @@ def config(tolerance):
 
 
 @contextmanager
-def stack(out, limit, tolerance, scale):
-    os.environ.update(ROS_DOMAIN_ID='186', ROS_LOCALHOST_ONLY='1', ROS_LOG_DIR=str(out),
+def stack(out, limit, tolerance, scale, *, domain=186, faults=None, world_hold=False):
+    os.environ.update(ROS_DOMAIN_ID=str(domain), ROS_LOCALHOST_ONLY='1', ROS_LOG_DIR=str(out),
                       RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
     for key in ['ROS_DISCOVERY_SERVER', 'FASTRTPS_DEFAULT_PROFILES_FILE',
                 'FASTDDS_DEFAULT_PROFILES_FILE', 'ROS_NAMESPACE']:
         os.environ.pop(key, None)
     params = config(tolerance)
+    mode, spin = 'none', .4
+    if faults is not None:
+        if faults.spin:
+            mode, spin = 'spin', faults.spin
+        local = params['local_costmap']['local_costmap']['ros__parameters']
+        local['plugins'].insert(1, 'scan_layer')
+        local['scan_layer'] = {
+            'plugin': 'nav2_costmap_2d::ObstacleLayer',
+            'observation_sources': 'synthetic',
+            'synthetic': dict(topic='/sim_cloud', data_type='PointCloud2',
+                              marking=True, clearing=True, obstacle_max_range=3.,
+                              raytrace_max_range=3.2, max_obstacle_height=1.),
+        }
     filename = out / 'params.yaml'
     filename.write_text(yaml.safe_dump(params, sort_keys=False))
     children = []
@@ -59,7 +72,8 @@ def stack(out, limit, tolerance, scale):
         node('fake_vel_transform', 'fake_vel_transform_node', '-r', '__node:=fake_vel_transform',
              '-r', '/tf:=/diagnostic_transform_tf')
         spawn('relay', sys.executable, ROOT / 'tools/chassis_drive.py', '--ros-args',
-              '-p', 'mode:=none', '-p', f'max_linear_speed:={limit}',
+              '-p', 'world_hold:='+str(world_hold).lower(), '-p', f'mode:={mode}', '-p', f'spin_rate:={spin}',
+              '-p', f'max_linear_speed:={limit}',
               '-p', f'linear_command_scale:={scale}')
         remap = ('-r', 'cmd_vel:=cmd_vel_controller')
         node('nav2_planner', 'planner_server')
