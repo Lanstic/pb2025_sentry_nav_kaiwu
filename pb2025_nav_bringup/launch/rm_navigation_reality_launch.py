@@ -39,6 +39,19 @@ from launch_ros.descriptions import ParameterFile
 from nav2_common.launch import RewrittenYaml
 
 
+def livox_environment():
+    """Use the SDK built by build_livox_sdk_isolated.sh for this driver only."""
+    folder = os.environ.get("LIVOX_ISOLATED_LIB_DIR")
+    if not folder:
+        return {}
+    directory = Path(folder).expanduser().resolve()
+    sdk = directory / "liblivox_lidar_sdk_shared.so"
+    if not sdk.is_file():
+        raise FileNotFoundError(sdk)
+    inherited = os.environ.get("LD_LIBRARY_PATH")
+    return {"LD_LIBRARY_PATH": str(directory) + (os.pathsep + inherited if inherited else "")}
+
+
 def select_mppi_params(context, config_dir):
     profile = LaunchConfiguration("mppi_profile").perform(context)
     profile_path = config_dir / {
@@ -255,6 +268,7 @@ def generate_launch_description():
         package="livox_ros_driver2",
         executable="livox_ros_driver2_node",
         name="livox_ros_driver2",
+        additional_env=livox_environment(),
         output="screen",
         namespace=namespace,
         parameters=[configured_params],

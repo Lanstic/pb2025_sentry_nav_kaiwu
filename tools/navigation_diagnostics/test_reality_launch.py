@@ -30,3 +30,17 @@ def test_container_default(profile, slam, mppi, explicit, expected):
         if isinstance(action, DeclareLaunchArgument):
             action.execute(ctx)
     assert ctx.launch_configurations['use_composition'] == expected
+
+
+def test_sdk_override_scoped_and_missing_path_fails(monkeypatch, tmp_path):
+    env = entry()['livox_environment']
+    monkeypatch.delenv('LIVOX_ISOLATED_LIB_DIR', raising=False)
+    assert env() == {}
+    monkeypatch.setenv('LIVOX_ISOLATED_LIB_DIR', str(tmp_path))
+    with pytest.raises(FileNotFoundError):
+        env()
+    (tmp_path / 'liblivox_lidar_sdk_shared.so').touch()
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/usr/local/lib')
+    assert env() == {'LD_LIBRARY_PATH': str(tmp_path) + ':/usr/local/lib'}
+    import os
+    assert os.environ['LD_LIBRARY_PATH'] == '/usr/local/lib'
