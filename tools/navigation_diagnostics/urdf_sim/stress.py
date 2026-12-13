@@ -50,7 +50,8 @@ def trial(n, client, monitor, goal, out, index, previous):
         if sample:
             x, y, _, fb, cmd, w, cw = sample
             estimate = math.hypot(x-goal[0], y-goal[1])
-            accepted = gate.update(now, status, estimate, fb, cmd, w < .02 and cw < 1e-6)
+            accepted = gate.update(now, status, estimate, fb, cmd, w < .02 and cw < 1e-6,
+                                   stamp=monitor.stamp_ns)
         else:
             estimate = None
             accepted = gate.update(now, status, 0., 0., 0., False)

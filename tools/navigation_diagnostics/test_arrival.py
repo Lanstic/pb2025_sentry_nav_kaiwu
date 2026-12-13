@@ -82,3 +82,28 @@ def test_body_velocity_conversion(hold, yaw_at_command, yaw, expected):
     node.yaw_now = yaw
     ChassisDrive.tick(node)
     assert (sent[0].linear.x, sent[0].linear.y) == pytest.approx(expected)
+
+
+def test_stationary_noise_and_distinct_samples():
+    from accept_test import Arrival
+    noisy, duplicate, outside = Arrival(), Arrival(), Arrival()
+    for i in range(60):
+        t = i*.05
+        d = [.047, .083, .044, .052, .063][i % 5]
+        accepted = noisy.update(t, 4, d, 0., 0., True, stamp=i)
+        assert not duplicate.update(t, 4, .01, 0., 0., True, stamp=0)
+        assert not outside.update(t, 4, .080, 0., 0., True, stamp=i)
+    assert accepted
+    assert not noisy.update(3., 4, .04, .024, 0., True, stamp=60)
+    assert not noisy.update(3.05, 4, .04, 0., 0., True, stamp=61)
+
+
+def test_stationary_window_resets_on_stale_jump_or_stamp_regression():
+    from accept_test import Arrival
+    for distance, fresh, stamp in [(.14, True, 26), (.02, False, 26), (.02, True, 2)]:
+        gate = Arrival()
+        for i in range(26):
+            accepted = gate.update(i*.05, 4, .05, 0., 0., True, stamp=i)
+        assert accepted
+        assert not gate.update(1.30, 4, distance, 0., 0., fresh, stamp=stamp)
+        assert not gate.update(1.35, 4, .05, 0., 0., True, stamp=27)

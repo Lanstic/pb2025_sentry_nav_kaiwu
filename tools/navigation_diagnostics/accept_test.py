@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """按本次 action、同步位姿和持续停稳验收到点。用法为 accept_test.py 距离m [观察秒数]。"""
+from collections import deque
 import math
 import sys
 import time
@@ -16,22 +17,41 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 
 class Arrival:
-    """A missed interval breaks the continuous one-second settling window."""
+    """Evaluate independent odometry stamps only while continuously stationary."""
 
     def __init__(self):
-        self.since = None
+        self.samples = deque()
         self.last = None
+        self.since = None
 
-    def update(self, now, status, distance, speed, command, fresh):
-        if self.last is None or now - self.last > .1:
+    def update(self, now, status, distance, speed, command, fresh, *, stamp=None):
+        # Replay callers without ROS use the sample time as their unique ID.
+        stamp = now if stamp is None else stamp
+        if self.last is not None and not 0 <= now - self.last <= .1:
+            self.samples.clear()
             self.since = None
         self.last = now
-        if not (fresh and status == GoalStatus.STATUS_SUCCEEDED and distance <= .075
-                and speed < .02 and command < 1e-6):
+        if (not fresh or status != GoalStatus.STATUS_SUCCEEDED or
+                not (0 <= distance <= .125 and 0 <= speed < .02 and 0 <= command < 1e-6)
+                or (self.samples and stamp < self.samples[-1][1])):
+            self.samples.clear()
             self.since = None
-        elif self.since is None:
+            return False
+        if self.since is None:
             self.since = now
-        return self.since is not None and now - self.since >= 1.
+        if not self.samples or stamp != self.samples[-1][1]:
+            self.samples.append((now, stamp, distance))
+        while self.samples and now - self.samples[0][0] > 1.:
+            self.samples.popleft()
+        count = len(self.samples)
+        if (now - self.since < 1. or count < 10 or
+                self.samples[-1][0] - self.samples[0][0] < .85):
+            return False
+        # Conservative margin against zero-mean jitter. A single repeated pose
+        # must never be counted as many independent observations.
+        mean = sum(d for _, _, d in self.samples) / count
+        variance = sum((d-mean)**2 for _, _, d in self.samples) / (count-1)
+        return mean + 2*math.sqrt(variance/count) <= .075
 
 
 class Monitor:
@@ -55,6 +75,7 @@ class Monitor:
             return None
         odom = self.state['odometry'][1]
         stamp = rclpy.time.Time.from_msg(odom.header.stamp)
+        self.stamp_ns = stamp.nanoseconds
         age = (self.node.get_clock().now() - stamp).nanoseconds * 1e-9
         if not 0 <= age <= .125 or not odom.header.frame_id:
             return None
@@ -127,7 +148,8 @@ def run(node, dist, post):
                 print(f't={now-start:.2f} error_mm={d*1000:.1f} age_ms={age*1000:.1f} '
                       f'cmd={cmd:.3f} fb={fb:.3f} wz={wz:.3f}')
                 last_log = now
-            stable = gate.update(now, status, d, fb, cmd, wz < .02 and cmd_wz < 1e-6)
+            stable = gate.update(now, status, d, fb, cmd, wz < .02 and cmd_wz < 1e-6,
+                                 stamp=monitor.stamp_ns)
             if settled is None and stable:
                 settled = now, x, y
             if settled:
