@@ -31,7 +31,9 @@ from launch.actions import (
 from launch.conditions import IfCondition
 from launch.event_handlers import OnShutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, TextSubstitution
+from launch.substitutions import (
+    AllSubstitution, EqualsSubstitution, IfElseSubstitution, LaunchConfiguration, TextSubstitution,
+)
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterFile
 from nav2_common.launch import RewrittenYaml
@@ -185,7 +187,15 @@ def generate_launch_description():
 
     declare_use_composition_cmd = DeclareLaunchArgument(
         "use_composition",
-        default_value="True",
+        # On Humble the shared container can crash during lifecycle teardown.
+        # Preserve explicit overrides and leave the other profiles unchanged.
+        default_value=IfElseSubstitution(
+            AllSubstitution(
+                slam, LaunchConfiguration("use_mppi"),
+                EqualsSubstitution(LaunchConfiguration("mppi_profile"), "chassis"),
+            ),
+            if_value="False", else_value="True",
+        ),
         description="Whether to use composed bringup",
     )
 
