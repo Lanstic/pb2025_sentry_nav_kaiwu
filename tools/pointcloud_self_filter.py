@@ -46,13 +46,21 @@ def ground_mask(x, y, z):
     # Bound the fit and the neighbourhood search even on dense scans.
     sample = candidates[::max(1, (len(candidates)+255)//256)]
     xy = np.column_stack((x[sample], y[sample])).astype(float)
-    design = np.column_stack((xy, np.ones(len(sample))))
+    # A single plane underestimates the floor near the scanner. Fit one
+    # bounded radial term only when both near and far ranges are observed.
+    radial = np.maximum(0., 1.15 - np.sqrt(r2[sample]))
+    if (radial > .2).sum() < 8 or (radial == 0).sum() < 10:
+        radial[:] = 0.
+    design = np.column_stack((xy, np.ones(len(sample)), radial))
     heights = z[sample]
     support = np.ones(len(sample), dtype=bool)
     for _ in range(3):
         if support.sum() < max(20, .65 * len(sample)):
             return result
         plane = np.linalg.lstsq(design[support], heights[support], rcond=None)[0]
+        if not 0. <= plane[3] <= .030:
+            design[:, 3] = 0.
+            plane = np.linalg.lstsq(design[support], heights[support], rcond=None)[0]
         support = np.abs(heights - design @ plane) <= .011
     if (support.sum() < max(20, .65 * len(sample)) or
             abs(np.median(heights[support])) > .012 or
@@ -65,7 +73,8 @@ def ground_mask(x, y, z):
         idx = candidates[start:start+256]
         nearby = ((x[idx, None] - anchors[:, 0])**2 +
                   (y[idx, None] - anchors[:, 1])**2 <= .40**2)
-        residual = z[idx] - (plane[0]*x[idx] + plane[1]*y[idx] + plane[2])
+        residual = z[idx] - (plane[0]*x[idx] + plane[1]*y[idx] + plane[2] +
+                             plane[3]*np.maximum(0., 1.15 - np.sqrt(r2[idx])))
         result[idx] = (nearby.sum(axis=1) >= 3) & (np.abs(residual) <= .014)
     # Preserve the upper return on a step even if it fits the noisy floor.
     # Check all neighbours, including those just outside the fit band.

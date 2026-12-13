@@ -76,3 +76,13 @@ def test_compact_low_object_with_occluded_floor():
     top = np.vstack([bx.ravel(), by.ravel(), np.full(25, .012)])
     mask = ground_mask(*np.hstack([np.vstack((x, y, z))[:, outside], top]))
     assert not mask[-25:].any()
+
+
+def test_supported_radial_floor_bias():
+    # Nearby returns show a small radius-dependent bias across multiple azimuths.
+    r, a = np.meshgrid(np.linspace(.55, 1.95, 11), np.linspace(.3, 2.8, 7))
+    r, a = r.ravel(), a.ravel()
+    z = .014 * np.maximum(0., (1.15-r)/.6)
+    z[11] += .009
+    mask = ground_mask(r*np.cos(a), r*np.sin(a), z)
+    assert mask[11]
