@@ -17,8 +17,8 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
-from launch.conditions import IfCondition
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, GroupAction, IncludeLaunchDescription
+from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, TextSubstitution
 from launch_ros.actions import Node
@@ -195,10 +195,24 @@ def generate_launch_description():
     ld.add_action(declare_use_rviz_cmd)
     ld.add_action(declare_use_respawn_cmd)
 
-    # Add the actions to launch all of the navigation nodes
-    ld.add_action(start_velodyne_convert_tool)
-    ld.add_action(bringup_cmd)
-    ld.add_action(joy_teleop_cmd)
-    ld.add_action(rviz_cmd)
-
+    # Exclusive, headless Gazebo benchmark. Never launch the teleop or
+    # normal navigation graph alongside the synthetic sensor publishers.
+    bench = LaunchConfiguration("wall_bench")
+    ld.add_action(DeclareLaunchArgument("wall_bench", default_value="false"))
+    ld.add_action(DeclareLaunchArgument("wall_case", default_value="inner"))
+    ld.add_action(DeclareLaunchArgument("wall_mode", default_value="base"))
+    ld.add_action(DeclareLaunchArgument("wall_seed", default_value="42"))
+    ld.add_action(ExecuteProcess(
+        condition=IfCondition(bench),
+        cmd=[
+            "bash", os.path.join(bringup_dir, "config", "simulation", "wall_lab", "launch_case.sh"),
+            LaunchConfiguration("wall_case"), LaunchConfiguration("wall_mode"),
+            LaunchConfiguration("wall_seed"),
+        ],
+        output="screen",
+    ))
+    ld.add_action(GroupAction(
+        condition=UnlessCondition(bench), scoped=False,
+        actions=[start_velodyne_convert_tool, bringup_cmd, joy_teleop_cmd, rviz_cmd],
+    ))
     return ld

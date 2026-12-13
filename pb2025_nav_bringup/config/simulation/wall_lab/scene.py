@@ -1,0 +1,122 @@
+"""One set of rectangles for Gazebo collisions, ray intersections and map costs."""
+from pathlib import Path
+import sqlite3
+import struct
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+CASES = ('parallel', 'oblique', 'inner', 'outer', 'spin', 'plane', 'gap', 'tight', 'blocked')
+# power2 global_costmap. Its one-metre outer strip is unknown.
+GLOBAL = np.array([-10.3384076, -1.70986515, 10.2615927, 6.59013497])
+RADIUS = .4
+MOUNT = np.array([0., .15, .42])
+GRID = (np.arange(100) - 49.5)*.05
+
+
+def wrap(x):
+    return (x + np.pi) % (2*np.pi) - np.pi
+
+
+def rotate(x, y, a):
+    return x*np.cos(a)-y*np.sin(a), x*np.sin(a)+y*np.cos(a)
+
+
+def line(a, b):
+    return np.linspace(a, b, int(np.linalg.norm(np.subtract(a, b))/.025)+1)
+
+
+class World:
+    def __init__(self, name, file):
+        self.name = name
+        right = {'oblique': 1.35, 'outer': 4.8, 'tight': .45}.get(name, .55)
+        top = 2.80 if name in ('spin', 'inner', 'gap') else 5.4
+        self.boxes = [(-5., -.65, -4.9, 5.6), (right, -.65, right+.1, 5.6),
+                      (-5., -.75, 5., -.65), (-5., top, 5., top+.1)]
+        if name == 'outer':
+            self.boxes.append((.55, -.65, 4.85, 1.45))
+            a = np.linspace(np.pi, np.pi/2, 36)
+            arc = np.c_[.55+.55*np.cos(a), 1.45+.55*np.sin(a)]
+            self.path = np.vstack([line((0, 0), arc[0])[:-1], arc, line(arc[-1], (3., 2.))[1:]])
+        elif top == 2.80:
+            a = np.linspace(0., np.pi/2, 42)
+            arc = np.c_[-.65+.65*np.cos(a), 1.6+.65*np.sin(a)]
+            self.path = np.vstack([line((0, 0), arc[0])[:-1], arc, line(arc[-1], (-2.5, 2.25))[1:]])
+        elif name == 'oblique':
+            self.path = np.vstack([line((0, 0), (.8, 1.65))[:-1], line((.8, 1.65), (.8, 4.1))])
+        else:
+            self.path = line((0, 0), (0, 4.2))
+        sdf = ET.parse(HERE/'arena.sdf')
+        pose = np.fromstring(sdf.find('.//frame/pose').text, sep=' ')
+        pose[2] += .15
+        np.testing.assert_allclose(pose, [*MOUNT, 0., np.pi/3, np.pi/2], atol=1e-8)
+        for k, (x, y, X, Y) in enumerate(self.boxes):
+            model = ET.SubElement(sdf.find('world'), 'model', name=f'wall{k}')
+            ET.SubElement(model, 'static').text = 'true'
+            ET.SubElement(model, 'pose').text = f'{(x+X)/2} {(y+Y)/2} 1.5 0 0 0'
+            link = ET.SubElement(model, 'link', name='wall')
+            for kind in ['collision', 'visual']:
+                ele = ET.SubElement(link, kind, name='box')
+                box = ET.SubElement(ET.SubElement(ele, 'geometry'), 'box')
+                ET.SubElement(box, 'size').text = f'{X-x} {Y-y} 3'
+        sdf.write(file)
+
+    def distance(self, x, y):
+        return np.minimum.reduce([np.hypot(x-np.clip(x, a, c), y-np.clip(y, b, d))
+                                  for a, b, c, d in self.boxes])
+
+    def grid(self, pos):
+        r = self.distance(pos[0]+GRID[None, :], pos[1]+GRID[:, None])
+        return np.select([r <= .025, r <= .4, r <= .85],
+                         [254, 253, 252*np.exp(-4*(r-.4))], 0).astype('u1')
+
+    def scan(self, states, pattern, rng, degraded):
+        # The archived XYZ directions are already rotated by the SDK. Only
+        # remove the old translation, never apply the installation rotation twice.
+        dt, dx, dy, dz, lines = pattern
+        yaw = np.unwrap(states[:, 3])+states[:, 7]
+        t = dt*1e-9
+        stamps = np.arange(11)*.005
+        angle = np.interp(t, stamps, yaw)
+        x = np.interp(t, stamps, states[:, 1]) - MOUNT[1]*np.sin(angle)
+        y = np.interp(t, stamps, states[:, 2]) + MOUNT[1]*np.cos(angle)
+        u, v = rotate(dx, dy, angle)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            dist = np.where(dz < 0, -MOUNT[2]/dz, (3-MOUNT[2])/dz)
+            axis = np.full(len(dt), 2)
+            for a, b, c, d in self.boxes:
+                t1, t2 = (a-x)/u, (c-x)/u
+                t3, t4 = (b-y)/v, (d-y)/v
+                tx, ty = np.minimum(t1, t2), np.minimum(t3, t4)
+                enter = np.maximum(tx, ty)
+                leave = np.minimum(np.maximum(t1, t2), np.maximum(t3, t4))
+                hit = (enter > 0) & (enter <= leave) & (enter < dist)
+                axis[hit] = (ty > tx)[hit]
+                dist[hit] = enter[hit]
+        incidence = np.abs(np.choose(axis, [u, v, dz]))
+        keep = (dist > .10) & (rng.random(len(dt)) < np.clip(incidence*5, .1, .985))
+        if degraded:
+            keep &= (axis == 2) | ((axis == 0) & (u > 0))
+        r = dist+rng.normal(size=len(dt))*(.008+.008*(1-incidence))
+        xyz = np.stack([dx*r, dy*r, dz*r], axis=1)+MOUNT
+        valid = keep & (np.linalg.norm(xyz, axis=1) >= .5)
+        counts = np.bincount(axis[valid], minlength=3)
+        return (dt[keep], xyz[keep], lines[keep]), counts
+
+
+def patterns(path):
+    db = sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro&immutable=1', uri=True)
+    sql = """SELECT data FROM messages JOIN topics ON topics.id=messages.topic_id
+             WHERE topics.name='/livox/lidar' ORDER BY messages.timestamp LIMIT 330 OFFSET 10"""
+    for raw, in db.execute(sql):
+        assert raw[:2] == b'\x00\x01' and raw[16:29] == b'front_mid360\0'
+        n, = struct.unpack_from('<I', raw, 52)
+        assert len(raw) in (55+n*20, 56+n*20)
+        xyz = np.ndarray((n, 3), '<f4', raw, 60, (20, 4)) - [0., .12, .40]
+        times = np.ndarray(n, '<u4', raw, 56, (20,))
+        r = np.linalg.norm(xyz, axis=1)
+        valid = (r > .1) & (times < 50000000)
+        rays = xyz[valid]/r[valid, None]
+        yield (times[valid], *rays.T, np.frombuffer(raw[74::20], 'u1')[valid])
+    db.close()

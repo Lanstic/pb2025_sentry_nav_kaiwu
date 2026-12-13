@@ -1,0 +1,113 @@
+# Simulation snapshot of reality @ 53fcc7e, inner optimizer only
+point_lio:
+  ros__parameters:
+    use_imu_as_input: false
+    prop_at_freq_of_imu: true
+    check_satu: true
+    init_map_size: 4000
+    point_filter_num: 8
+    space_down_sample: true
+    filter_size_surf: 0.2
+    filter_size_map: 0.2
+    ivox_nearby_type: 18
+    runtime_pos_log_enable: false
+    common:
+      lid_topic: livox/lidar
+      imu_topic: livox/imu_rotated
+      con_frame: false
+      con_frame_num: 1
+      cut_frame: false
+      cut_frame_time_interval: 0.05
+      time_diff_lidar_to_imu: 0.0
+    prior_pcd:
+      enable: false
+      init_pose:
+      - 0.0
+      - 0.0
+      - 0.0
+    preprocess:
+      lidar_type: 1
+      scan_line: 4
+      timestamp_unit: 3
+      blind: 0.5
+    mapping:
+      imu_en: true
+      extrinsic_est_en: false
+      imu_time_inte: 0.005
+      lidar_time_inte: 0.1
+      satu_acc: 4.0
+      satu_gyro: 35.0
+      acc_norm: 1.0
+      lidar_meas_cov: 0.01
+      acc_cov_output: 500.0
+      gyr_cov_output: 1000.0
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      imu_meas_acc_cov: 0.1
+      imu_meas_omg_cov: 0.1
+      gyr_cov_input: 0.1
+      acc_cov_input: 0.1
+      plane_thr: 0.1
+      match_s: 81.0
+      ivox_grid_resolution: 0.5
+      gravity:
+      - 0.0
+      - 0.0
+      - -9.81
+      gravity_init:
+      - 0.0
+      - 0.0
+      - -9.81
+      extrinsic_T:
+      - 0.0
+      - 0.0
+      - 0.0
+      extrinsic_R:
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+    odometry:
+      publish_odometry_without_downsample: false
+    publish:
+      path_en: false
+      scan_publish_en: true
+      scan_bodyframe_pub_en: false
+      tf_send_en: false
+    pcd_save:
+      pcd_save_en: false
+      interval: -1
+wall_mppi:
+  ros__parameters:
+    controller_frequency: 20.0
+    FollowPath:
+      motion_model: Omni
+      model_dt: 0.05
+      time_steps: 30
+      batch_size: 600
+      iteration_count: 1
+      vx_max: 0.8
+      vx_min: -0.8
+      vy_max: 1.0
+      wz_max: 0.0
+      vx_std: 0.4
+      vy_std: 0.4
+      wz_std: 0.05
+      prune_distance: 2.5
+      transform_tolerance: 0.15
+      visualize: false
+      critics:
+      - ConstraintCritic
+      - CostCritic
+      - GoalCritic
+      - PathAlignCritic
+      - PathFollowCritic
+      CostCritic:
+        consider_footprint: false
+      PathAlignCritic:
+        offset_from_furthest: 6
