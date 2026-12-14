@@ -1,0 +1,1090 @@
+"""Production full-chain Gazebo regression for the chassis profile.
+
+Sensor rays come from the real static bag through the real Gazebo Arena.
+The ROS graph runs the production self-filter, pointcloud_to_laserscan,
+sync_slam_toolbox, grid_margin, Nav2 costmaps/BT/GoalApproachController,
+fake_vel_transform and chassis_drive relay. No hardware device is opened.
+"""
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+import numpy as np
+import yaml
+
+# Keep this process and its simulated children in a private loopback domain.
+os.environ['ROS_LOCALHOST_ONLY'] = '1'
+os.environ['RMW_IMPLEMENTATION'] = 'rmw_fastrtps_cpp'
+os.environ.setdefault('ROS_DOMAIN_ID', '190')
+os.environ.setdefault('IGN_IP', '127.0.0.1')
+os.environ.setdefault('IGN_PARTITION', 'fullchain_lab')
+for _k in ('ROS_DISCOVERY_SERVER', 'FASTRTPS_DEFAULT_PROFILES_FILE',
+           'FASTDDS_DEFAULT_PROFILES_FILE', 'ROS_NAMESPACE'):
+    os.environ.pop(_k, None)
+
+import rclpy
+from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_prefix
+from geometry_msgs.msg import TransformStamped, Twist
+from nav2_msgs.action import NavigateToPose
+from nav2_msgs.srv import GetCostmap
+from nav_msgs.msg import OccupancyGrid, Odometry, Path as NavPath
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import JointState, LaserScan, PointCloud2, PointField
+from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+
+from scene import RADIUS, World, patterns, rotate, wrap
+from native import Arena
+from slam_map import PROJECT_Z_MAX, PROJECT_Z_MIN, transform_points
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+WARMUP_S = 2.0
+TICK_S = .005
+LOOP_S = .01
+TICKS_PER_LOOP = 2
+SCAN_PERIOD_S = .05
+
+
+def point_at_distance(path, distance):
+    path = np.asarray(path, float)
+    remaining = max(0., distance)
+    for a, b in zip(path[:-1], path[1:]):
+        step = b - a
+        seg = float(np.linalg.norm(step))
+        if seg <= 1e-9:
+            continue
+        if remaining <= seg:
+            return a + step * (remaining / seg)
+        remaining -= seg
+    return path[-1].copy()
+
+
+def path_fraction(path, distance):
+    return point_at_distance(path, distance)
+
+
+def replace_value(obj):
+    if isinstance(obj, dict):
+        return {k: replace_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [replace_value(v) for v in obj]
+    if isinstance(obj, str):
+        return obj.replace('<robot_namespace>', '')
+    return obj
+
+
+def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_heading=0.1):
+    bringup = ROOT / 'pb2025_nav_bringup'
+    directory = bringup / 'config/reality'
+    params = yaml.safe_load((directory / 'nav2_params.yaml').read_text().replace(
+        '$(find-pkg-share pb2025_nav_bringup)', str(bringup)))
+    for name, override in yaml.safe_load((directory / 'mppi_chassis.yaml').read_text()).items():
+        params[name]['ros__parameters'].update(override['ros__parameters'])
+    params = replace_value(params)
+    for name in ('global_costmap', 'local_costmap'):
+        cm = params[name][name]['ros__parameters']
+        cm['plugins'] = ['static_layer', 'inflation_layer']
+        cm.pop('intensity_voxel_layer', None)
+        cm['static_layer']['plugin'] = 'nav2_costmap_2d::StaticLayer'
+        cm['static_layer']['map_subscribe_transient_local'] = True
+        cm['static_layer']['map_topic'] = '/global_grid_input' if name == 'global_costmap' else '/map'
+    params['planner_server']['ros__parameters']['GridBased']['allow_unknown'] = False
+    # pb_nav2_plugins is an empty submodule in this workspace; the stock
+    # BackUp behavior keeps the BT recovery server loadable in simulation.
+    params['behavior_server']['ros__parameters']['backup']['plugin'] = 'nav2_behaviors/BackUp'
+    params['global_costmap']['global_costmap']['ros__parameters'].update(
+        width=5, height=5, origin_x=-2.5, origin_y=-2.5)
+    params['pointcloud_to_laserscan']['ros__parameters'].update(
+        target_frame='base_footprint', min_height=min_height, max_height=1.5,
+        min_intensity=0.0, max_intensity=255.0)
+    params['slam_toolbox']['ros__parameters'].update(
+        scan_topic='obstacle_scan', base_frame='base_footprint',
+        odom_frame='odom', map_frame='map', mode='mapping',
+        minimum_travel_distance=min_travel, minimum_travel_heading=min_heading)
+    params['fake_vel_transform']['ros__parameters'].update(
+        spin_while_moving=True, init_spin_speed=0.0, always_spin=False)
+    params.setdefault('controller_server', {}).setdefault('ros__parameters', {})
+    if project_z_min is not None:
+        params['pointcloud_to_laserscan']['ros__parameters']['min_height'] = project_z_min
+    path = out / 'params.yaml'
+    path.write_text(yaml.safe_dump(params, sort_keys=False))
+    return path
+
+
+def _prefix_exe(package, executable):
+    return str(Path(get_package_prefix(package)) / 'lib' / package / executable)
+
+
+class FullChain(Node):
+    def __init__(self, opt, world, path, params_file):
+        super().__init__('full_chain_lab')
+        self.opt = opt
+        self.world = world
+        self.path = path
+        self.goal = point_at_distance(path, opt.goal_distance)
+        self.rng = np.random.default_rng(opt.seed)
+        raw_patterns = list(patterns(opt.bag, limit=470, offset=10))
+        # Adjacent bag messages cover complementary half-FOVs. Merge each
+        # pair into one full-FOV scan using only the real recorded rays.
+        self.pattern_pairs = [(raw_patterns[i], raw_patterns[i+1])
+                              for i in range(0, len(raw_patterns)-1, 2)]
+        self.pattern_order = np.random.default_rng(opt.seed + 123).permutation(len(self.pattern_pairs))
+        self.pattern_index = 0
+        self.state = np.zeros(8)
+        self.state_hist = [self.state.copy()]
+        self.arena = Arena(str(world_file_for(opt.out_scene)))
+        self.cmd = Twist()
+        self.cmd_t = None
+        self.cmd_raw = Twist()
+        self.cmd_raw_t = None
+        self.cmd_ctrl = Twist()
+        self.cmd_ctrl_t = None
+        self.cmd_gimbal = None
+        self.cmd_gimbal_t = None
+        self.odom_fake = None
+        self.odom_fake_t = None
+        self.map_msg = None
+        self.map_t = None
+        self.grid_msg = None
+        self.grid_t = None
+        self.plan = None
+        self.plan_t = None
+        self.tf_broadcaster = TransformBroadcaster(self)
+        self.static_broadcaster = StaticTransformBroadcaster(self)
+        self.pub_scan = self.create_publisher(PointCloud2, '/registered_scan', 10)
+        self.pub_odom = self.create_publisher(Odometry, '/odometry', 10)
+        self.pub_joint = self.create_publisher(JointState, '/serial/gimbal_joint_state', 50)
+        self.pub_motion = self.create_publisher(Twist, '/serial/robot_motion', 10)
+        self.pub_cmd_gimbal = self.create_publisher(JointState, '/cmd_gimbal_joint', 10)
+        best = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Twist, '/cmd_vel', lambda m: self.set_twist('cmd', m), 10)
+        self.create_subscription(Twist, '/cmd_vel_raw', lambda m: self.set_twist('raw', m), 10)
+        self.create_subscription(Twist, '/cmd_vel_controller', lambda m: self.set_twist('ctrl', m), 10)
+        self.create_subscription(JointState, '/cmd_gimbal_joint', self.on_gimbal, 10)
+        self.create_subscription(Odometry, '/odometry_fake', self.on_odom_fake, best)
+        self.create_subscription(NavPath, '/plan', self.on_plan, 10)
+        self.create_subscription(OccupancyGrid, '/map', self.on_map,
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                            reliability=ReliabilityPolicy.RELIABLE))
+        self.create_subscription(PointCloud2, '/cloud_no_self', self.on_debug_cloud, best)
+        self.create_subscription(LaserScan, '/obstacle_scan', self.on_debug_scan, best)
+        self.create_subscription(OccupancyGrid, '/global_grid_input', self.on_grid,
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                            reliability=ReliabilityPolicy.RELIABLE))
+        self.action = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        self.goal_future = None
+        self.goal_handle = None
+        self.result_future = None
+        self.goal_grid_ready = True
+        self.goal_sent_at = None
+        self.goal_sent_sim_time = None
+        self.goal_sent_nominal_wall = None
+        self.result_at = None
+        self.result_trial_t = None
+        self.status = None
+        self.loop_start_wall = None
+        self.first_odom_after_goal = None
+        self.first_odom_wall = None
+        self.done_reason = None
+        self.trace = []
+        self.map_margins = []
+        self.map_warning_frames = 0
+        self.last_odom_pub = None
+        self.last_tf_pub = None
+        self.last_scan_pub = None
+        self.odom_stamps = []
+        self.odom_ages = []
+        self.tf_ages = []
+        self.scan_ages = []
+        self.last_map_update = None
+        self.debug_counts = dict(cloud=0, scan=0, map=0, global_grid=0)
+        self.last_odom_stamp_msg = None
+        self.max_gap_ms = 0.
+        self.sim_time = 0.
+        self.loop_count = 0
+        self.trial_t = 0.
+        self.last_tick_wall = time.monotonic()
+        self.odom_fault_active = False
+        self.gimbal_target = None
+        self.initial_yaw = 0.
+        self.start_wall = time.monotonic()
+        # start static transforms (map->odom identity and gimbal_yaw->front_mid360)
+        self.send_static_stage = True
+
+    def set_twist(self, name, msg):
+        stamp = self.get_clock().now()
+        if name == 'cmd':
+            self.cmd, self.cmd_t = msg, stamp
+        elif name == 'raw':
+            self.cmd_raw, self.cmd_raw_t = msg, stamp
+        else:
+            self.cmd_ctrl, self.cmd_ctrl_t = msg, stamp
+
+    def on_debug_cloud(self, msg):
+        self.debug_counts['cloud'] += 1
+        self.debug_cloud_w = getattr(self, 'debug_cloud_w', msg.width)
+        self.debug_cloud_w = msg.width
+
+    def on_debug_scan(self, msg):
+        self.debug_counts['scan'] += 1
+        import numpy as _np
+        r = _np.asarray(msg.ranges, dtype=float)
+        finite = r[_np.isfinite(r)]
+        idx = _np.flatnonzero(_np.isfinite(r))
+        ang = msg.angle_min + idx * msg.angle_increment if len(idx) else _np.array([])
+        ep = _np.c_[r[idx]*_np.cos(ang), r[idx]*_np.sin(ang)] if len(idx) else _np.zeros((0, 2))
+        cells = set((int(_np.floor((x+10)/.05)), int(_np.floor((y+10)/.05))) for x, y in ep)
+        self.debug_scan = dict(n=len(r), finite=len(finite),
+                               rmin=float(finite.min()) if len(finite) else None,
+                               rmax=float(finite.max()) if len(finite) else None,
+                               amin=float(ang.min()) if len(ang) else None,
+                               amax=float(ang.max()) if len(ang) else None,
+                               full360=bool(len(idx) and (ang.min() < -2.5) and (ang.max() > 2.5)),
+                               ep_bounds=[float(ep[:,0].min()), float(ep[:,1].min()), float(ep[:,0].max()), float(ep[:,1].max())] if len(ep) else None,
+                               ep_cells=len(cells),
+                               frame=msg.header.frame_id,
+                               stamp=(msg.header.stamp.sec, msg.header.stamp.nanosec))
+
+    def on_gimbal(self, msg):
+        names = list(msg.name)
+        if 'gimbal_yaw_joint' in names:
+            idx = names.index('gimbal_yaw_joint')
+            if idx < len(msg.position) and math.isfinite(msg.position[idx]):
+                self.cmd_gimbal = float(msg.position[idx])
+                self.cmd_gimbal_t = time.monotonic()
+
+    def on_odom_fake(self, msg):
+        self.odom_fake = msg
+        self.odom_fake_t = time.monotonic()
+
+    def on_plan(self, msg):
+        if msg.poses:
+            self.plan = msg
+            self.plan_t = time.monotonic()
+
+    def on_grid(self, msg):
+        self.debug_counts['global_grid'] += 1
+        i = msg.info
+        if msg.header.frame_id == 'map' and i.resolution > 0 and i.width*i.height == len(msg.data) > 0:
+            self.grid_msg = msg
+            self.grid_t = time.monotonic()
+
+    def on_map(self, msg):
+        i = msg.info
+        if msg.header.frame_id == 'map' and i.resolution > 0 and i.width*i.height == len(msg.data) > 0:
+            self.map_msg = msg
+            self.map_t = time.monotonic()
+            self.debug_counts['map'] += 1
+
+    def publish_static(self):
+        # Static map->odom and gimbal_yaw->front_mid360 are launched as
+        # production tf2_ros static_transform_publisher processes.
+        return
+
+    def in_fault_window(self, phase):
+        if self.goal_sent_sim_time is None:
+            return False
+        if phase == 'stall' and self.opt.stall_ms > 0:
+            return self.opt.stall_at <= self.trial_t < self.opt.stall_at + self.opt.stall_ms/1000.
+        if phase == 'startup' and self.opt.startup_stale_ms > 0:
+            return self.trial_t < self.opt.startup_stale_ms/1000.
+        return False
+
+    def odom_fresh(self):
+        if self.cmd_t is None:
+            return Twist()
+        age = (self.get_clock().now() - self.cmd_t).nanoseconds*1e-9
+        if not 0 <= age <= .3:
+            return Twist()
+        return self.cmd
+
+    def gimbal_rate(self, state):
+        base = float(state[3])
+        wz = float(state[6])
+        joint = float(state[7])
+        lidar = base + joint
+        if self.cmd_gimbal is None or time.monotonic()-self.cmd_gimbal_t > .3:
+            target = lidar
+        else:
+            target = self.cmd_gimbal
+        err = wrap(target - lidar)
+        rate = -wz + float(np.clip(self.opt.gimbal_gain * err, -1.2, 1.2))
+        return float(np.clip(rate, -self.opt.gimbal_max_rate, self.opt.gimbal_max_rate))
+
+    def step(self, n=TICKS_PER_LOOP):
+        for _ in range(n):
+            cmd = self.odom_fresh()
+            speed_ok = math.isfinite(cmd.linear.x) and math.isfinite(cmd.linear.y)
+            vx, vy = (float(cmd.linear.x), float(cmd.linear.y)) if speed_ok else (0., 0.)
+            wz_cmd = float(cmd.angular.z) if math.isfinite(cmd.angular.z) else 0.
+            # Model the measured wheel translation gain (relay 0.70 x firmware sqrt2).
+            vx *= self.opt.plant_translation_gain * self.opt.wheel_scale
+            vy *= self.opt.plant_translation_gain * self.opt.wheel_scale
+            speed = math.hypot(vx, vy)
+            if self.opt.wheel_yaw_drift_per_m:
+                wz_cmd += self.opt.wheel_yaw_drift_per_m * speed
+            rate = self.gimbal_rate(self.state)
+            self.state = self.arena.step([vx, vy, wz_cmd, rate], 1)[0]
+            self.sim_time = float(self.state[0])
+            if self.goal_sent_sim_time is None:
+                self.trial_t = 0.
+            else:
+                self.trial_t = max(0., self.sim_time - self.goal_sent_sim_time)
+            self.state_hist.append(self.state.copy())
+            if len(self.state_hist) > 40:
+                self.state_hist = self.state_hist[-40:]
+            self.loop_count += 1
+
+    def publish_scan(self):
+        if self.in_fault_window('stall') and self.opt.stall_scan:
+            return
+        states = np.asarray(self.state_hist[-11:])
+        if len(states) < 11:
+            return
+        pair = self.pattern_pairs[self.pattern_order[self.pattern_index % len(self.pattern_order)]]
+        self.pattern_index += 1
+        parts = []
+        for pattern in pair:
+            scan, _ = self.world.scan(states, pattern, self.rng, False, self.opt.scan_noise_scale)
+            parts.append(scan[1])
+        pts = np.vstack(parts)[::self.opt.scan_stride]
+        if self.opt.publish_raw:
+            cloud_pts = pts
+        else:
+            cloud_pts = self.filter_cloud(pts)
+        pose = (float(self.state[1]), float(self.state[2]),
+                float(self.state[3]) + float(self.state[7]))
+        world_pts = transform_points(cloud_pts, pose)
+        msg = PointCloud2()
+        msg.header.frame_id = 'odom'
+        msg.header.stamp = (self.last_odom_stamp_msg if self.last_odom_stamp_msg is not None
+                            else self.get_clock().now().to_msg())
+        msg.height = 1
+        msg.width = len(world_pts)
+        msg.fields = [PointField(name=n, offset=i*4, datatype=PointField.FLOAT32, count=1)
+                      for i, n in enumerate('xyz')]
+        msg.is_bigendian = False
+        msg.point_step = 12
+        msg.row_step = 12 * len(world_pts)
+        msg.is_dense = True
+        msg.data = world_pts.astype('<f4').tobytes()
+        self.pub_scan.publish(msg)
+        self.last_scan_pub = time.monotonic()
+
+    def filter_cloud(self, pts):
+        # The production self_filter node consumes /registered_scan. For the
+        # raw/cylinder/ground/full matrix the filter node is configured per run;
+        # publishing registered_scan here lets that real node do the filtering.
+        return pts
+
+    def publish_odom_tf(self):
+        if self.in_fault_window('stall') or self.in_fault_window('startup'):
+            return
+        now = self.get_clock().now()
+        if self.first_odom_wall is None:
+            self.first_odom_wall = time.monotonic()
+        if self.goal_sent_sim_time is not None and self.first_odom_after_goal is None:
+            self.first_odom_after_goal = time.monotonic()
+        stamp = now.to_msg()
+        s = self.state
+        base_yaw = float(s[3])
+        lidar_yaw = base_yaw + float(s[7])
+        od = Odometry()
+        od.header.stamp = stamp
+        od.header.frame_id = 'odom'
+        od.child_frame_id = 'gimbal_yaw'
+        od.pose.pose.position.x = float(s[1])
+        od.pose.pose.position.y = float(s[2])
+        od.pose.pose.position.z = 0.0
+        od.pose.pose.orientation.z = math.sin(lidar_yaw/2)
+        od.pose.pose.orientation.w = math.cos(lidar_yaw/2)
+        vx, vy = rotate(float(s[4]), float(s[5]), -base_yaw)
+        od.twist.twist.linear.x = vx
+        od.twist.twist.linear.y = vy
+        od.twist.twist.angular.z = float(s[6])
+        self.pub_odom.publish(od)
+        self.odom_stamps.append((time.monotonic(), stamp.sec + stamp.nanosec*1e-9))
+        self.odom_ages.append(0.)
+        tf = TransformStamped()
+        tf.header.stamp = stamp
+        tf.header.frame_id = 'odom'
+        tf.child_frame_id = 'base_footprint'
+        tf.transform.translation.x = float(s[1])
+        tf.transform.translation.y = float(s[2])
+        tf.transform.rotation.z = math.sin(base_yaw/2)
+        tf.transform.rotation.w = math.cos(base_yaw/2)
+        self.tf_broadcaster.sendTransform(tf)
+        self.last_odom_stamp_msg = stamp
+        self.last_odom_pub = time.monotonic()
+        self.last_tf_pub = self.last_odom_pub
+
+    def publish_joint_motion(self):
+        now = self.get_clock().now()
+        s = self.state
+        base_yaw, joint = float(s[3]), float(s[7])
+        j = JointState()
+        j.header.stamp = now.to_msg()
+        j.name = ['gimbal_yaw_odom_joint', 'gimbal_yaw_joint', 'gimbal_pitch_joint']
+        j.position = [joint, base_yaw + joint, 0.0]
+        self.pub_joint.publish(j)
+        m = Twist()
+        vx, vy = rotate(float(s[4]), float(s[5]), -base_yaw)
+        m.linear.x = vx * self.opt.wheel_feedback_scale
+        m.linear.y = vy * self.opt.wheel_feedback_scale
+        m.angular.z = float(s[6]) * self.opt.wheel_feedback_yaw_scale
+        self.pub_motion.publish(m)
+
+    def sample_state(self, t):
+        s = self.state
+        cmd = self.odom_fresh()
+        now = time.monotonic()
+        cmd_speed = math.hypot(cmd.linear.x, cmd.linear.y)
+        actual_speed = math.hypot(float(s[4]), float(s[5]))
+        if self.odom_stamps:
+            odom_age = max(0., (self.get_clock().now().nanoseconds*1e-9 - self.odom_stamps[-1][1])*1000)
+        else:
+            odom_age = 999999.
+        self.odom_ages.append(odom_age)
+        self.tf_ages.append(odom_age)
+        scan_age = (now - self.last_scan_pub)*1000 if self.last_scan_pub else 999999.
+        self.scan_ages.append(scan_age)
+        margin = None
+        if self.map_msg is not None:
+            info = self.map_msg.info
+            q = info.origin.orientation
+            # map orientation is identity in this loop
+            x0, y0 = info.origin.position.x, info.origin.position.y
+            x1 = x0 + info.width * info.resolution
+            y1 = y0 + info.height * info.resolution
+            margin = min(s[1]-x0, x1-s[1], s[2]-y0, y1-s[2]) - RADIUS
+            self.map_margins.append(margin)
+            if margin < 0:
+                self.map_warning_frames += 1
+        clearance = float(self.world.distance(s[1], s[2]) - RADIUS)
+        axis = wrap(float(s[3]) + float(s[7]) + math.pi/2)
+        plan_tan = None
+        if self.plan is not None and len(self.plan.poses) >= 2:
+            pts = np.array([[pp.pose.position.x, pp.pose.position.y] for pp in self.plan.poses])
+            i = int(np.argmin(np.linalg.norm(pts - np.array([s[1], s[2]]), axis=1)))
+            a = pts[max(0, i-10)]
+            b = pts[min(len(pts)-1, i+10)]
+            if np.linalg.norm(b-a) > 1e-9:
+                plan_tan = math.degrees(math.atan2(b[1]-a[1], b[0]-a[0]))
+        self.trace.append(dict(
+            t=round(t, 4), sim_til=round(self.sim_time, 4),
+            x=float(s[1]), y=float(s[2]), yaw=float(s[3]), q=float(s[7]),
+            lidar_yaw=float(s[3])+float(s[7]),
+            vx_actual=float(s[4]), vy_actual=float(s[5]), wz_actual=float(s[6]),
+            speed_actual=actual_speed, cmd_speed=cmd_speed,
+            cmd_vx=float(cmd.linear.x), cmd_vy=float(cmd.linear.y),
+            cmd_wz=float(cmd.angular.z),
+            cmd_raw_speed=math.hypot(self.cmd_raw.linear.x, self.cmd_raw.linear.y),
+            cmd_ctrl_speed=math.hypot(self.cmd_ctrl.linear.x, self.cmd_ctrl.linear.y),
+            gimbal_axis_deg=math.degrees(axis),
+            plan_tangent_deg=plan_tan, clearance=clearance,
+            odom_age_ms=odom_age, scan_age_ms=scan_age,
+            map_margin=margin, pattern=self.pattern_index))
+
+    def duration_exceeded(self):
+        return self.trial_t > self.opt.max_trial_s
+
+    def send_goal(self):
+        self.goal_sent_at = time.monotonic()
+        self.goal_sent_sim_time = self.sim_time
+        self.goal_sent_nominal_wall = time.monotonic()
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = 'map'
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(self.goal[0])
+        goal.pose.pose.position.y = float(self.goal[1])
+        goal.pose.pose.orientation.w = 1.
+        self.goal_future = self.action.send_goal_async(goal)
+        self.goal_sent_shape = (self.goal[0], self.goal[1])
+
+    def process_action(self):
+        if self.goal_future is not None and self.goal_future.done() and self.goal_handle is None:
+            self.goal_handle = self.goal_future.result()
+            if self.goal_handle is not None and self.goal_handle.accepted:
+                self.result_future = self.goal_handle.get_result_async()
+            else:
+                self.done_reason = 'rejected'
+        if self.result_future is not None and self.result_future.done() and self.status is None:
+            result = self.result_future.result()
+            self.status = result.status
+            self.result_at = time.monotonic()
+            self.result_trial_t = self.trial_t
+            self.done_reason = 'result'
+        if self.goal_handle is not None and self.result_future is not None and not self.result_future.done():
+            if time.monotonic() - self.goal_sent_at > self.opt.goal_timeout_s:
+                self.done_reason = 'timeout'
+                self.goal_handle.cancel_goal_async()
+        if self.done_reason == 'result' and time.monotonic() - self.result_at > 2.0:
+            return True
+        if self.done_reason in ('timeout', 'rejected') and (
+                self.done_reason == 'rejected' or time.monotonic() - self.goal_sent_at > self.opt.goal_timeout_s + 1.0):
+            return True
+        return False
+
+
+def world_file_for(out_scene):
+    return out_scene
+
+
+def _debug_cells(m, goal, state):
+    import numpy as _np
+    info = m.info
+    arr = _np.asarray(m.data, dtype=_np.int8).reshape(info.height, info.width)
+    def rc(x, y):
+        return (int(math.floor((x-info.origin.position.x)/info.resolution)),
+                int(math.floor((y-info.origin.position.y)/info.resolution)))
+    gx, gy = rc(goal[0], goal[1])
+    rx, ry = rc(state[1], state[2])
+    vals = {}
+    for label, r, c in (('goal', gy, gx), ('robot', ry, rx)):
+        vals[label] = None if not (0 <= r < info.height and 0 <= c < info.width) else int(arr[r, c])
+    vals['goal_window'] = None if not (0 <= gy-2 < info.height and 0 <= gx-2 < info.width) else arr[max(0,gy-2):gy+3, max(0,gx-2):gx+3].tolist()
+    vals['robot_window'] = None if not (0 <= ry-2 < info.height and 0 <= rx-2 < info.width) else arr[max(0,ry-2):ry+3, max(0,rx-2):rx+3].tolist()
+    vals['flipped_goal'] = int(arr[info.height-1-gy, gx]) if (0 <= info.height-1-gy < info.height and 0 <= gx < info.width) else None
+    vals['flipped_robot'] = int(arr[info.height-1-ry, rx]) if (0 <= info.height-1-ry < info.height and 0 <= rx < info.width) else None
+    fy, fx = _np.where(arr == 100)
+    fwy = info.origin.position.y + (info.height-1-fy+.5)*info.resolution
+    fwx = info.origin.position.x + (fx+.5)*info.resolution
+    vals['flip_occ_bounds'] = [float(fwx.min()), float(fwy.min()), float(fwx.max()), float(fwy.max())] if len(fx) else None
+    fy, fx = _np.where(arr == 0)
+    fwy = info.origin.position.y + (info.height-1-fy+.5)*info.resolution
+    fwx = info.origin.position.x + (fx+.5)*info.resolution
+    vals['flip_free_bounds'] = [float(fwx.min()), float(fwy.min()), float(fwx.max()), float(fwy.max())] if len(fx) else None
+    vals['counts'] = {int(v): int((arr == v).sum()) for v in _np.unique(arr)}
+    ys, xs = _np.where(arr == 0)
+    if len(xs):
+        wx = info.origin.position.x + (xs + .5) * info.resolution
+        wy = info.origin.position.y + (ys + .5) * info.resolution
+        vals['free_bounds'] = [float(wx.min()), float(wy.min()), float(wx.max()), float(wy.max())]
+    ys, xs = _np.where(arr == 100)
+    if len(xs):
+        wx = info.origin.position.x + (xs + .5) * info.resolution
+        wy = info.origin.position.y + (ys + .5) * info.resolution
+        vals['occ_bounds'] = [float(wx.min()), float(wy.min()), float(wx.max()), float(wy.max())]
+    return vals
+
+
+def launch_nodes(opt, params_file, out):
+    procs = []
+
+    def spawn(name, argv):
+        log = (out / f'{name}.log').open('w')
+        procs.append((name, subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT,
+                                             cwd=out, env=os.environ.copy())))
+
+    def ros_exe(pkg, exe):
+        return _prefix_exe(pkg, exe)
+
+    spawn('self_filter', [
+        sys.executable, str(ROOT / 'tools/pointcloud_self_filter.py'), '--ros-args',
+        '-r', '__node:=pointcloud_self_filter',
+        '-p', 'input_topic:=/registered_scan',
+        '-p', 'output_topic:=/cloud_no_self',
+        '-p', f'robot_radius:={opt.self_filter_radius}',
+        '-p', f'filter_ground:={"true" if opt.self_filter_ground else "false"}',
+        '-p', 'z_min:=0.0', '-p', 'z_max:=1.0', '-p', 'map_frame:=odom'])
+    spawn('pointcloud_to_laserscan', [
+        '/opt/ros/humble/lib/pointcloud_to_laserscan/pointcloud_to_laserscan_node',
+        '--ros-args', '-r', '__node:=pointcloud_to_laserscan',
+        '--params-file', str(params_file),
+        '-r', 'cloud_in:=cloud_no_self', '-r', 'scan:=obstacle_scan'])
+    spawn('slam_toolbox', [
+        '/opt/ros/humble/lib/slam_toolbox/sync_slam_toolbox_node',
+        '--ros-args', '-r', '__node:=slam_toolbox', '--params-file', str(params_file)])
+    spawn('grid_margin', [
+        sys.executable, str(ROOT / 'tools/navigation_diagnostics/grid_margin.py')])
+    spawn('static_map_odom', [
+        '/opt/ros/humble/lib/tf2_ros/static_transform_publisher',
+        '--x', '0', '--y', '0', '--z', '0', '--roll', '0', '--pitch', '0', '--yaw', '0',
+        '--frame-id', 'map', '--child-frame-id', 'odom'])
+    spawn('static_mount', [
+        '/opt/ros/humble/lib/tf2_ros/static_transform_publisher',
+        '--x', '0', '--y', '0', '--z', '0', '--roll', '0', '--pitch', '0', '--yaw', '0',
+        '--frame-id', 'gimbal_yaw', '--child-frame-id', 'front_mid360'])
+    spawn('fake_vel_transform', [
+        ros_exe('fake_vel_transform', 'fake_vel_transform_node'),
+        '--ros-args', '-r', '__node:=fake_vel_transform', '--params-file', str(params_file)])
+    spawn('chassis_drive', [
+        sys.executable, str(ROOT / 'tools/chassis_drive.py'), '--ros-args',
+        '-r', '__node:=chassis_drive',
+        '-p', 'mode:=spin', '-p', f'spin_rate:={opt.spin_rate}',
+        '-p', f'max_total_wz:={opt.max_total_wz}',
+        '-p', 'max_linear_speed:=0.30', '-p', 'linear_command_scale:=0.70',
+        '-p', 'world_hold:=false'])
+    spawn('lidar_axis_controller', [
+        sys.executable, str(ROOT / 'tools/lidar_axis_controller.py'), '--ros-args',
+        '-r', '__node:=lidar_axis_controller',
+        '-p', 'enabled:=true', '-p', 'target_mode:=tangent', '-p', 'max_rate:=8.0'])
+    remap = ('-r', 'cmd_vel:=cmd_vel_controller')
+    spawn('planner_server', [
+        ros_exe('nav2_planner', 'planner_server'), '--ros-args',
+        '--params-file', str(params_file)])
+    spawn('controller_server', [
+        ros_exe('nav2_controller', 'controller_server'), '--ros-args',
+        '--params-file', str(params_file), *remap])
+    spawn('behavior_server', [
+        ros_exe('nav2_behaviors', 'behavior_server'), '--ros-args',
+        '--params-file', str(params_file), *remap])
+    spawn('velocity_smoother', [
+        ros_exe('nav2_velocity_smoother', 'velocity_smoother'), '--ros-args',
+        '--params-file', str(params_file),
+        '-r', 'cmd_vel:=cmd_vel_controller', '-r', 'cmd_vel_smoothed:=cmd_vel_nav2_result'])
+    spawn('bt_navigator', [
+        ros_exe('nav2_bt_navigator', 'bt_navigator'), '--ros-args',
+        '--params-file', str(params_file), '-r', 'cmd_vel:=cmd_vel_nav2_result'])
+    spawn('manager', [
+        ros_exe('nav2_lifecycle_manager', 'lifecycle_manager'), '--ros-args',
+        '-p', 'autostart:=true',
+        '-p', 'node_names:=[planner_server,controller_server,behavior_server,velocity_smoother,bt_navigator]'])
+    return procs
+
+
+def stop_nodes(procs):
+    for _, p in reversed(procs):
+        if p.poll() is None:
+            p.send_signal(signal.SIGINT)
+    deadline = time.monotonic()+4
+    for _, p in procs:
+        while p.poll() is None and time.monotonic() < deadline:
+            time.sleep(.05)
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def query_costmap(node, name):
+    client = node.create_client(GetCostmap, f'/{name}/get_costmap')
+    if not client.wait_for_service(timeout_sec=2.0):
+        return None
+    fut = client.call_async(GetCostmap.Request())
+    deadline = time.monotonic()+3.0
+    while not fut.done() and time.monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=.05)
+    if not fut.done() or fut.result() is None:
+        return None
+    return fut.result().map
+
+
+def map_cell_stats(data, width, height, res, origin_x, origin_y, world, path, low_boxes):
+    arr = np.asarray(data, dtype=np.int8).reshape(height, width)
+    xs = origin_x + (np.arange(width) + .5) * res
+    ys = origin_y + (np.arange(height) + .5) * res
+    cx, cy = np.meshgrid(xs, ys)
+    d = world.distance(cx, cy)
+    p = np.asarray(path, float)
+    corridor = np.min(np.hypot(cx[None, :, :]-p[:, 0, None, None],
+                               cy[None, :, :]-p[:, 1, None, None]), axis=0) <= 1.5
+    low_mask = np.zeros_like(corridor)
+    for x0, y0, X, Y, h in low_boxes:
+        low_mask |= ((cx >= x0-.10) & (cx <= X+.10) & (cy >= y0-.10) & (cy <= Y+.10))
+    free = (d > .20) & corridor & ~low_mask
+    occupied = arr == 100
+    unknown = arr == -1
+    out = dict(occupied_cells=int(occupied.sum()),
+               unknown_cells=int(unknown.sum()),
+               unknown_ratio=float(unknown.mean()),
+               unknown_ratio_corridor=float(unknown[corridor].mean()) if corridor.any() else None,
+               false_free_occupied_cells=int(np.count_nonzero(occupied & free)),
+               wall_cells=int(np.count_nonzero(occupied & (d <= .10) & corridor)))
+    for i, (x0, y0, X, Y, h) in enumerate(low_boxes):
+        mask = (cx >= x0-.05) & (cx <= X+.05) & (cy >= y0-.05) & (cy <= Y+.05)
+        out[f'low_cells_{i}_{int(round(h*1000))}mm'] = int(np.count_nonzero(occupied & mask))
+    near = corridor & (d > .20) & ~low_mask & (
+        np.min(np.hypot(cx[None,:,:]-p[:,0,None,None], cy[None,:,:]-p[:,1,None,None]),axis=0) <= .9)
+    out['near_false_occupied_cells'] = int(np.count_nonzero(occupied & near))
+    return out
+
+
+def costmap_stats(costmap, world, path, low_boxes):
+    if costmap is None:
+        return dict(costmap_ok=False)
+    m = costmap.metadata
+    data = np.asarray(costmap.data, dtype=np.uint8).reshape(m.size_y, m.size_x)
+    res = m.resolution
+    x0, y0 = m.origin.position.x, m.origin.position.y
+    xs = x0 + (np.arange(m.size_x) + .5) * res
+    ys = y0 + (np.arange(m.size_y) + .5) * res
+    cx, cy = np.meshgrid(xs, ys)
+    d = world.distance(cx, cy)
+    p = np.asarray(path, float)
+    corridor = np.min(np.hypot(cx[None, :, :]-p[:, 0, None, None],
+                               cy[None, :, :]-p[:, 1, None, None]), axis=0) <= 1.5
+    low_mask = np.zeros_like(corridor)
+    for x0, y0, X, Y, h in low_boxes:
+        low_mask |= ((cx >= x0-.10) & (cx <= X+.10) & (cy >= y0-.10) & (cy <= Y+.10))
+    free = (d > .20) & corridor & ~low_mask
+    unknown = data == 255
+    lethal = data == 254
+    out = dict(costmap_ok=True, costmap_size=[int(m.size_x), int(m.size_y)],
+               unknown_ratio=float(unknown.mean()),
+               unknown_ratio_corridor=float(unknown[corridor].mean()) if corridor.any() else None,
+               cost255_cells=int(unknown.sum()),
+               lethal_cells=int(lethal.sum()),
+               false_free_lethal_cells=int(np.count_nonzero(lethal & free)),
+               near_false_lethal_cells=int(np.count_nonzero(lethal & (d > .20) & ~low_mask & (
+                   np.min(np.hypot(cx[None,:,:]-p[:,0,None,None], cy[None,:,:]-p[:,1,None,None]),axis=0) <= .9))))
+    for i, (x0, y0, X, Y, h) in enumerate(low_boxes):
+        mask = (cx >= x0-.05) & (cx <= X+.05) & (cy >= y0-.05) & (cy <= Y+.05)
+        out[f'low_lethal_cells_{i}_{int(round(h*1000))}mm'] = int(np.count_nonzero(lethal & mask))
+        out[f'low_inscribed_cells_{i}_{int(round(h*1000))}mm'] = int(np.count_nonzero((data >= 253) & (data != 255) & mask))
+    return out
+
+
+def summarize(node, opt, world, path, goal, params_file):
+    trace = node.trace
+    if not trace:
+        return dict(error='no trace')
+    t = np.asarray([r['t'] for r in trace])
+    speed = np.asarray([r['speed_actual'] for r in trace])
+    cmd_speed = np.asarray([r['cmd_speed'] for r in trace])
+    wz = np.asarray([r['wz_actual'] for r in trace])
+    cmd_wz = np.asarray([r['cmd_wz'] for r in trace])
+    clearance = np.asarray([r['clearance'] for r in trace])
+    odom_age = np.asarray([r['odom_age_ms'] for r in trace])
+    scan_age = np.asarray([r['scan_age_ms'] for r in trace])
+    x = np.asarray([r['x'] for r in trace])
+    y = np.asarray([r['y'] for r in trace])
+    gaxis = np.asarray([r['gimbal_axis_deg'] for r in trace])
+    goal_err = np.hypot(x-goal[0], y-goal[1])
+    final_err = float(goal_err[-1])
+    result_time = None
+    result_err = None
+    if node.result_trial_t is not None:
+        result_time = node.result_trial_t
+        idx = int(np.argmin(np.abs(t - result_time)))
+        result_err = float(goal_err[idx])
+    # axis error against plan or world path tangent
+    tangent_err = []
+    if node.plan is not None and node.plan.poses:
+        plan = np.array([[pp.pose.position.x, pp.pose.position.y] for pp in node.plan.poses])
+        ref_path = plan
+    else:
+        ref_path = path
+    tangent_err_steady = []
+    for row in trace:
+        if row['speed_actual'] < .05:
+            continue
+        if row.get('plan_tangent_deg') not in (None, ''):
+            ref_deg = float(row['plan_tangent_deg'])
+        else:
+            p = np.array([row['x'], row['y']])
+            i = int(np.argmin(np.linalg.norm(ref_path-p, axis=1)))
+            a = ref_path[max(0, i-10)]
+            b = ref_path[min(len(ref_path)-1, i+10)]
+            if np.linalg.norm(b-a) < 1e-6:
+                continue
+            ref_deg = math.degrees(math.atan2(b[1]-a[1], b[0]-a[0]))
+        ang = math.degrees(wrap(math.radians(ref_deg) - math.radians(row['gimbal_axis_deg'])))
+        tangent_err.append(abs(ang))
+        if row['t'] >= 2.0:
+            tangent_err_steady.append(abs(ang))
+    seglen = np.hypot(np.diff(x), np.diff(y))
+    traj_len = float(seglen.sum())
+    straight = float(np.linalg.norm(np.array([x[-1], y[-1]]) - np.array([x[0], y[0]])))
+    # settled window: last second all cmd zero and speed < .02
+    tail = [r for r in trace if t[-1]-r['t'] <= 1.0]
+    settled = bool(len(tail) >= 2 and all(r['cmd_speed'] < 1e-6 and r['speed_actual'] < .02 for r in tail))
+    # gaps and age
+    stamps = [s for _, s in node.odom_stamps]
+    gaps = np.diff(stamps)*1000 if len(stamps) > 1 else np.array([])
+    max_gap = float(gaps.max()) if len(gaps) else None
+    odom_age_max = float(max(node.odom_ages)) if node.odom_ages else None
+    scan_age_max = float(max(node.scan_ages)) if node.scan_ages else None
+    freshness_rejects = int(sum(a > 125. for a in node.odom_ages))
+    loc_ok = bool(max_gap is not None and max_gap <= 125. and odom_age_max <= 125.)
+    map_cm = query_costmap(node, 'global_costmap')
+    local_cm = query_costmap(node, 'local_costmap')
+    if False and map_cm is not None:
+        m = map_cm.metadata
+        arr = np.asarray(map_cm.data, dtype=np.uint8).reshape(m.size_y, m.size_x)
+        def win(x, y):
+            c = int(math.floor((x-m.origin.position.x)/m.resolution))
+            r = int(math.floor((y-m.origin.position.y)/m.resolution))
+            return None if not (0 <= r < m.size_y and 0 <= c < m.size_x) else arr[max(0,r-2):r+3, max(0,c-2):c+3].tolist()
+        ys, xs = np.where(arr >= 253)
+        xs_w = m.origin.position.x + (xs+.5)*m.resolution
+        ys_w = m.origin.position.y + (ys+.5)*m.resolution
+        near = np.hypot(xs_w, ys_w) < .8
+        near_pts = np.c_[xs_w[near], ys_w[near], arr[ys[near], xs[near]]][:20].round(3).tolist()
+        marr = None if node.map_msg is None else np.asarray(node.map_msg.data, dtype=np.int8).reshape(node.map_msg.info.height, node.map_msg.info.width)
+        mocc = []
+        if marr is not None:
+            mi = node.map_msg.info
+            oy, ox = np.where(marr == 100)
+            oxw = mi.origin.position.x + (ox+.5)*mi.resolution
+            oyw = mi.origin.position.y + (oy+.5)*mi.resolution
+            sel = np.hypot(oxw, oyw) < .8
+            d_near = np.hypot(oxw[sel], oyw[sel])
+            order = np.argsort(d_near)
+            mocc = np.c_[oxw[sel][order], oyw[sel][order], d_near[order]][:30].round(3).tolist()
+        print('DEBUG_COSTMAP', dict(size=[m.size_x,m.size_y], origin=[m.origin.position.x,m.origin.position.y],
+                                   start=win(0.,0.), goal=win(goal[0],goal[1]),
+                                   near_lethal=near_pts, map_occ_near=mocc), flush=True)
+    map_stats = {}
+    if node.map_msg is not None:
+        info = node.map_msg.info
+        map_stats = map_cell_stats(node.map_msg.data, info.width, info.height,
+                                   info.resolution, info.origin.position.x,
+                                   info.origin.position.y, world, path, world.low_boxes)
+    cm_stats = costmap_stats(map_cm, world, path, world.low_boxes)
+    cm_local = costmap_stats(local_cm, world, path, world.low_boxes)
+    min_margin = float(min(node.map_margins)) if node.map_margins else None
+    metrics = dict(
+        scene=opt.scene, filter=opt.filter, min_height=opt.min_height,
+        spin_rate=opt.spin_rate, max_total_wz=opt.max_total_wz,
+        gimbal_max_rate=opt.gimbal_max_rate, plant_translation_gain=opt.plant_translation_gain,
+        wheel_scale=opt.wheel_scale, wheel_yaw_drift_per_m=opt.wheel_yaw_drift_per_m,
+        wheel_feedback_yaw_scale=opt.wheel_feedback_yaw_scale,
+        stall_ms=opt.stall_ms, stall_at=opt.stall_at, startup_stale_ms=opt.startup_stale_ms,
+        seed=opt.seed,
+        frames=len(trace), duration_s=float(t[-1]),
+        goal_grid_ready=getattr(node, 'goal_grid_ready', True),
+        action_status=int(node.status) if node.status is not None else None,
+        action_result_s=result_time, action_result_error_m=result_err,
+        goal_error_final_m=final_err, settled=settled,
+        speed_actual_max=float(speed.max()), speed_actual_mean=float(speed.mean()),
+        cmd_vel_max=float(cmd_speed.max()), cmd_wz_max=float(np.max(np.abs(cmd_wz))),
+        wz_actual_max=float(np.max(np.abs(wz))), wz_actual_mean=float(np.mean(wz)),
+        spin_target_reached=bool(np.max(np.abs(wz)) >= abs(opt.spin_rate)-.05) if opt.spin_rate else True,
+        min_clearance_m=float(clearance.min()),
+        detour_ratio=float(traj_len/straight) if straight > 1e-6 else None,
+        gimbal_axis_error95_deg=float(np.percentile(tangent_err, 95)) if tangent_err else None,
+        gimbal_axis_error_max_deg=float(np.max(tangent_err)) if tangent_err else None,
+        gimbal_axis_error95_steady_deg=float(np.percentile(tangent_err_steady, 95)) if tangent_err_steady else None,
+        odom_max_gap_ms=max_gap, odom_age_max_ms=odom_age_max,
+        startup_first_odom_ms=(None if node.first_odom_after_goal is None or node.goal_sent_at is None
+                               else (node.first_odom_after_goal-node.goal_sent_at)*1000),
+        scan_age_max_ms=scan_age_max, freshness_reject_frames=freshness_rejects,
+        localization_pass=bool(loc_ok and node.first_odom_after_goal is not None and
+                               node.goal_sent_at is not None and
+                               (node.first_odom_after_goal-node.goal_sent_at)*1000 <= 125.),
+        map_min_margin_m=min_margin, map_bounds_warnings=node.map_warning_frames,
+        **map_stats, **{f'global_{k}': v for k, v in cm_stats.items()},
+        **{f'local_{k}': v for k, v in cm_local.items()},
+        plan_end_error_m=None if node.plan is None else float(np.linalg.norm(
+            np.array([node.plan.poses[-1].pose.position.x,
+                      node.plan.poses[-1].pose.position.y])-goal)),
+    )
+    metrics['pass'] = bool(
+        metrics['action_status'] == GoalStatus.STATUS_SUCCEEDED and
+        metrics['goal_error_final_m'] <= .15 and metrics['settled'] and
+        metrics['min_clearance_m'] >= .05 and metrics['speed_actual_max'] <= .42 and
+        metrics['localization_pass'] is True)
+    return metrics
+
+
+def run(opt):
+    out = opt.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    (out / 'roslog').mkdir()
+    os.environ['ROS_LOG_DIR'] = str(out / 'roslog')
+    world_file = out / 'world.sdf'
+    world = World(opt.scene, world_file)
+    opt.out_scene = str(world_file)
+    path = world.path
+    params_file = build_params(out, opt.min_height, None, opt.slam_min_travel, opt.slam_min_heading)
+    (out / 'scene.json').write_text(json.dumps(
+        dict(path=path.tolist(), walls=world.boxes, low_boxes=world.low_boxes)))
+    procs = []
+    node = None
+    try:
+        procs = launch_nodes(opt, params_file, out)
+        rclpy.init(args=[])
+        node = FullChain(opt, world, path, params_file)
+        manager_log = out / 'manager.log'
+        goal_sent = False
+        last_trace = -1.
+        next_tick = time.monotonic()
+        start_wall = time.monotonic()
+        node.loop_start_wall = start_wall
+        ready_logged = False
+        goal_ready_wait = 0
+        outer_idx = 0
+        while True:
+            now = time.monotonic()
+            if now < next_tick:
+                rclpy.spin_once(node, timeout_sec=0)
+                time.sleep(min(.002, max(0., next_tick-now)))
+                continue
+            rclpy.spin_once(node, timeout_sec=0)
+            node.step(TICKS_PER_LOOP)
+            next_tick = max(next_tick + LOOP_S, time.monotonic())
+            now = time.monotonic()
+            outer_idx += 1
+            node.publish_joint_motion()
+            do_scan = outer_idx % 5 == 0
+            if outer_idx % 2 == 0 or do_scan:
+                node.publish_odom_tf()
+            if do_scan:
+                node.publish_scan()
+            node.process_action()
+            if not goal_sent:
+                if any(p.poll() is not None for _, p in procs):
+                    dead = [n for n, p in procs if p.poll() is not None]
+                    raise RuntimeError(f'child exited before goal: {dead}')
+                manager_ok = (manager_log.exists() and
+                              'Managed nodes are active' in manager_log.read_text())
+                if (node.action.server_is_ready() and manager_ok and
+                        node.sim_time >= WARMUP_S and node.map_msg is not None):
+                    if not ready_logged:
+                        ready_logged = True
+                    info = node.grid_msg.info if node.grid_msg is not None else None
+                    ok = False
+                    if info is not None:
+                        key = (round(info.origin.position.x, 3), round(info.origin.position.y, 3),
+                               info.width, info.height, round(info.resolution, 4))
+                        if getattr(node, '_grid_key', None) != key:
+                            node._grid_key = key
+                            node._grid_key_since = time.monotonic()
+                            node._grid_ok_since = None
+                        bounds_stable = time.monotonic() - getattr(node, '_grid_key_since', 0.) >= 1.5
+                        arr = np.asarray(node.grid_msg.data, dtype=np.int8).reshape(info.height, info.width)
+                        xs = info.origin.position.x + (np.arange(info.width) + .5) * info.resolution
+                        ys = info.origin.position.y + (np.arange(info.height) + .5) * info.resolution
+                        gx_grid, gy_grid = np.meshgrid(xs, ys)
+                        for wx, wy in ((0., 0.), tuple(node.goal)):
+                            gx = int(math.floor((wx-info.origin.position.x)/info.resolution))
+                            gy = int(math.floor((wy-info.origin.position.y)/info.resolution))
+                            if not (0 <= gx < info.width and 0 <= gy < info.height and arr[gy, gx] == 0):
+                                ok = False
+                                break
+                            near = np.hypot(gx_grid-wx, gy_grid-wy) <= .45
+                            if np.any(arr[near] == 100):
+                                ok = False
+                                break
+                        else:
+                            ok = bool(bounds_stable)
+                    if ok:
+                        if getattr(node, '_grid_ok_since', None) is None:
+                            node._grid_ok_since = time.monotonic()
+                        elif time.monotonic() - node._grid_ok_since >= 0.8:
+                            node.send_goal()
+                            goal_sent = True
+                    else:
+                        node._grid_ok_since = None
+                        if (time.monotonic() - start_wall > 12.0 and
+                                node.grid_msg is not None):
+                            # Proceed anyway for degraded filter variants so the
+                            # planner rejection and costmap metrics are recorded.
+                            node.goal_grid_ready = False
+                            node.send_goal()
+                            goal_sent = True
+                    if not goal_sent and time.monotonic() - start_wall > 18.0:
+                        raise RuntimeError('goal/start cell never observed free in global grid')
+                if time.monotonic() - start_wall > 20.0:
+                    raise RuntimeError('Nav2 graph or map not ready')
+                continue
+            node.process_action()
+            if node.first_odom_after_goal is not None:
+                pass
+            if node.trial_t - last_trace >= .05:
+                node.sample_state(node.trial_t)
+                last_trace = node.trial_t
+            if node.trial_t > opt.max_trial_s:
+                node.done_reason = node.done_reason or 'max_time'
+            if node.done_reason is not None:
+                if node.done_reason == 'result':
+                    if node.result_at is not None and time.monotonic()-node.result_at > 2.0:
+                        break
+                elif node.done_reason in ('timeout', 'rejected', 'max_time'):
+                    if node.done_reason != 'max_time' or node.trial_t > opt.max_trial_s + 1.0:
+                        break
+            if any(p.poll() is not None for _, p in procs):
+                dead = [n for n, p in procs if p.poll() is not None]
+                raise RuntimeError(f'child exited during run: {dead}')
+            if node.trial_t > opt.max_trial_s + 2.0:
+                break
+        metrics = summarize(node, opt, world, path, node.goal, params_file)
+        trace_file = out / 'trace.csv'
+        with trace_file.open('w') as f:
+            writer = csv.DictWriter(f, fieldnames=list(node.trace[0].keys()))
+            writer.writeheader()
+            writer.writerows(node.trace)
+        (out / 'summary.json').write_text(json.dumps(metrics, indent=2, default=str)+'\n')
+        if node.map_msg is not None:
+            mi = node.map_msg.info
+            np.savez(out / 'final_map.npz',
+                     data=np.asarray(node.map_msg.data, dtype=np.int8).reshape(mi.height, mi.width),
+                     origin=np.array([mi.origin.position.x, mi.origin.position.y]),
+                     res=mi.resolution)
+        print(json.dumps(metrics), flush=True)
+        return metrics
+    finally:
+        if node is not None:
+            try:
+                if node.handle is not None and node.result_future is not None and not node.result_future.done():
+                    node.handle.cancel_goal_async()
+                time.sleep(.1)
+            except Exception:
+                pass
+            try:
+                node.arena.close()
+            except Exception:
+                pass
+            node.destroy_node()
+        stop_nodes(procs)
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--scene', default='low_chain',
+                    choices=('low_chain', 'obstacle', 'outer', 'inner', 'parallel',
+                             'chain_obstacle', 'chain_outer'))
+    ap.add_argument('--filter', default='full', choices=('raw', 'cylinder', 'ground', 'full'))
+    ap.add_argument('--min-height', type=float, default=-.35)
+    ap.add_argument('--spin-rate', type=float, default=3.)
+    ap.add_argument('--max-total-wz', type=float, default=3.)
+    ap.add_argument('--gimbal-max-rate', type=float, default=3.)
+    ap.add_argument('--gimbal-gain', type=float, default=8.)
+    ap.add_argument('--goal-distance', type=float, default=2.4)
+    ap.add_argument('--max-trial-s', type=float, default=16.)
+    ap.add_argument('--goal-timeout-s', type=float, default=14.)
+    ap.add_argument('--plant-translation-gain', type=float, default=1.37)
+    ap.add_argument('--wheel-scale', type=float, default=1.)
+    ap.add_argument('--wheel-yaw-drift-per-m', type=float, default=0.)
+    ap.add_argument('--wheel-feedback-scale', type=float, default=1.)
+    ap.add_argument('--wheel-feedback-yaw-scale', type=float, default=1.)
+    ap.add_argument('--stall-ms', type=float, default=0.)
+    ap.add_argument('--stall-at', type=float, default=2.5)
+    ap.add_argument('--stall-scan', action='store_true')
+    ap.add_argument('--startup-stale-ms', type=float, default=0.)
+    ap.add_argument('--scan-stride', type=int, default=8)
+    ap.add_argument('--scan-noise-scale', type=float, default=0.25)
+    ap.add_argument('--slam-min-travel', type=float, default=0.1)
+    ap.add_argument('--slam-min-heading', type=float, default=0.1)
+    ap.add_argument('--seed', type=int, default=42)
+    ap.add_argument('--bag', type=Path, required=True)
+    ap.add_argument('--publish-raw', action='store_true')
+    ap.add_argument('--self-filter-radius', type=float)
+    ap.add_argument('--self-filter-ground', type=int)
+    args = ap.parse_args()
+    if args.filter == 'raw':
+        args.self_filter_radius, args.self_filter_ground = 0., 0
+    elif args.filter == 'cylinder':
+        args.self_filter_radius, args.self_filter_ground = .5, 0
+    elif args.filter == 'ground':
+        args.self_filter_radius, args.self_filter_ground = 0., 1
+    else:
+        args.self_filter_radius, args.self_filter_ground = .5, 1
+    if args.self_filter_radius is None:
+        args.self_filter_radius = .5
+    if args.self_filter_ground is None:
+        args.self_filter_ground = 1
+    run(args)

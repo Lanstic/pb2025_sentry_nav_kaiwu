@@ -84,6 +84,29 @@ def test_body_velocity_conversion(hold, yaw_at_command, yaw, expected):
     assert (sent[0].linear.x, sent[0].linear.y) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize('rel', [0., .4, -1.2, math.pi/2])
+def test_gimbal_frame_is_rotated_back_to_chassis(rel):
+    from types import SimpleNamespace
+    from chassis_drive import ChassisDrive, Twist
+    from rclpy.time import Time
+
+    values = dict(world_hold=False, input_timeout=.3, max_total_wz=1.5, mode='none',
+                  max_linear_speed=.3, linear_command_scale=.7)
+    sent = []
+    node = SimpleNamespace(
+        get_clock=lambda: SimpleNamespace(now=lambda: Time()),
+        get_parameter=lambda k: SimpleNamespace(value=values[k]),
+        yaw_now=0., joint_rel=rel, compensate_gimbal_frame=True,
+        pub=SimpleNamespace(publish=sent.append))
+    msg = Twist()
+    msg.linear.x = .2
+    ChassisDrive.on_cmd(node, msg)
+    ChassisDrive.tick(node)
+    # fake_vel_transform applied R(-rel); the relay must apply R(+rel).
+    assert sent[0].linear.x == pytest.approx(.2 * math.cos(rel) * .7)
+    assert sent[0].linear.y == pytest.approx(.2 * math.sin(rel) * .7)
+
+
 def test_stationary_noise_and_distinct_samples():
     from accept_test import Arrival
     noisy, duplicate, outside = Arrival(), Arrival(), Arrival()

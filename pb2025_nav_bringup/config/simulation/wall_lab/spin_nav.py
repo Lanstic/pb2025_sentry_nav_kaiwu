@@ -16,7 +16,7 @@ PERIOD = DT*TICKS
 START = 2.4
 FIELDS = ('t x y yaw vx vy wz q axis_ref vx_cmd vy_cmd wz_cmd vx_body vy_body '
           'clearance cross_track axis_error phase_error velocity_error peak_speed min_gap '
-          'gimbal_rate').split()
+          'gimbal_rate obs_age_ms stale_gate').split()
 
 
 def spin(t, speed, profile, rate=5.):
@@ -38,8 +38,9 @@ def transform(v, yaw, q, wz, age, predict, discrete=False):
 
 
 def drive(arena, v, obs, s, wz, rate, opt):
+    scale = float(getattr(opt, 'wheel_scale', 1.0))
     if not opt.live_joint:
-        body = transform(v, obs[3], obs[7], obs[6], s[0]-obs[0], opt.predict, opt.discrete)
+        body = transform(v, obs[3], obs[7], obs[6], s[0]-obs[0], opt.predict, opt.discrete) * scale
         block = arena.step([*body, wz, rate], TICKS)
         applied = np.mean(rotate(*body, np.r_[s[3], block[:-1, 3]]), axis=1)
         return block, applied, body
@@ -50,7 +51,7 @@ def drive(arena, v, obs, s, wz, rate, opt):
     ref = rotate(*fake, -obs[7])
     block, applied, commands = [], [], []
     for _ in range(TICKS):
-        body = rotate(*ref, s[7])
+        body = np.array(rotate(*ref, s[7])) * scale
         applied.append(rotate(*body, s[3]))
         commands.append(body)
         s = arena.step([*body, wz, rate], 1)[0]
@@ -99,17 +100,42 @@ def run(opt):
     v = np.zeros(2)
     rows = []
     settled = 0
+    frozen = None
+    ages_ms, gate_frames, stale_frames = [], 0, 0
+    applied_stamps = []
+    initial_yaw = None
+    stale_ms = float(getattr(opt, 'stall_ms', 0.))
+    stale_at = float(getattr(opt, 'stall_at', 4.))
+    gate_on = bool(getattr(opt, 'freshness_gate', True))
+    gate_limit = float(getattr(opt, 'freshness_limit_ms', 125.))/1000.
+    yaw_drift_per_m = float(getattr(opt, 'wheel_yaw_drift_per_m', 0.))
     try:
         for k in range(800):
             s = history[-1]
             obs = history[max(0, len(history)-1-lag)]
+            in_stall = stale_ms > 0 and stale_at <= s[0] < stale_at + stale_ms/1000.
+            if in_stall:
+                if frozen is None:
+                    frozen = obs.copy()
+                obs = frozen
+            else:
+                frozen = None
+            age = max(0., float(s[0]-obs[0]))
+            ages_ms.append(age*1000.)
+            if age > gate_limit:
+                stale_frames += 1
+            if initial_yaw is None and s[0] >= START:
+                initial_yaw = float(s[3])
             pos = obs[1:3]
             d = np.linalg.norm(path[-1]-pos)
             i = np.argmin(np.linalg.norm(path-pos, axis=1))
             tangent = path[min(i+10, len(path)-1)]-path[max(0, i-10)]
             axis = np.arctan2(tangent[1], tangent[0])-np.pi/2
             desired = np.zeros(2)
-            if s[0] >= START and d > .035:
+            gated = bool(gate_on and age > gate_limit)
+            if gated:
+                gate_frames += 1
+            elif s[0] >= START and d > .035:
                 if d < .23:
                     desired = 1.3*(path[-1]-pos)
                 else:
@@ -117,20 +143,26 @@ def run(opt):
                                            costmap(world, pos))
             v += clip(opt.alpha*(clip(desired, .30)-v), .8*PERIOD)
             wz = spin(s[0], np.linalg.norm(v), opt.profile, opt.spin_rate)
+            if gated:
+                wz = 0.
+            if yaw_drift_per_m:
+                wz += yaw_drift_per_m * float(np.linalg.norm(v))
             rate = -s[6]+np.clip(opt.gimbal_gain*wrap(axis-s[3]-s[7]), -1.2, 1.2)
             rate = float(np.clip(rate, -opt.gimbal_max_rate, opt.gimbal_max_rate))
             block, applied, body = drive(arena, v, obs, s, wz, rate, opt)
             history.extend(block)
+            applied_stamps.append((k, float(s[0])))
             end = block[-1]
             gaps = world.distance(block[:, 1], block[:, 2])-RADIUS
             cross = np.linalg.norm(path-end[1:3], axis=1).min()
             axis_err = np.degrees(wrap(end[3]+end[7]-axis))
             rows.append([*end, axis, *v, wz, *body, gaps[-1], cross, axis_err,
                          angle_error(applied, v), angle_error(end[4:6], v),
-                         np.linalg.norm(block[:, 4:6], axis=1).max(), gaps.min(), rate])
+                         np.linalg.norm(block[:, 4:6], axis=1).max(), gaps.min(), rate,
+                         age*1000., int(gated)])
             if gaps.min() <= 0:
                 break
-            still = d <= .035 and np.linalg.norm(end[4:6]) < .02
+            still = d <= .035 and np.linalg.norm(end[4:6]) < .02 and not gated
             settled = settled+1 if still else 0
             if settled >= 10:
                 break
@@ -156,7 +188,17 @@ def run(opt):
                    wz_max=a.wz.max(), wz_error_max=abs(a.wz-a.wz_cmd).max(),
                    axis95_deg=p95(a.axis_error), phase95_deg=p95(a.phase_error),
                    velocity95_deg=p95(a.velocity_error),
-                   gimbal_rate_max=float(np.max(np.abs(data.gimbal_rate))))
+                   gimbal_rate_max=float(np.max(np.abs(data.gimbal_rate))),
+                   max_age_ms=float(np.max(ages_ms)) if ages_ms else None,
+                   stale_frames=stale_frames, gate_frames=gate_frames,
+                   localization_pass=bool((np.max(ages_ms) if ages_ms else 0.) <=
+                                          gate_limit*1000.),
+                   yaw_drift_total_deg=float(np.degrees(wrap(end[3]-initial_yaw)))
+                   if initial_yaw is not None else None,
+                   wheel_scale=float(getattr(opt, 'wheel_scale', 1.0)),
+                   wheel_yaw_drift_per_m=yaw_drift_per_m,
+                   stall_ms=stale_ms, stall_at=stale_at,
+                   freshness_limit_ms=gate_limit*1000.)
     (out/'summary.json').write_text(json.dumps(metrics, indent=2, allow_nan=False)+'\n')
     print(metrics)
 
@@ -175,6 +217,13 @@ if __name__ == '__main__':
     mode.add_argument('--predict', action='store_true')
     parser.add_argument('--discrete', action='store_true')
     parser.add_argument('--alpha', type=float, default=1.)
+    parser.add_argument('--stall-ms', type=float, default=0.)
+    parser.add_argument('--stall-at', type=float, default=4.)
+    parser.add_argument('--freshness-limit-ms', type=float, default=125.)
+    parser.add_argument('--no-freshness-gate', dest='freshness_gate',
+                        action='store_false', default=True)
+    parser.add_argument('--wheel-yaw-drift-per-m', type=float, default=0.)
+    parser.add_argument('--wheel-scale', type=float, default=1.)
     args = parser.parse_args()
     if (not 0 < args.alpha <= 1 or not 0 < args.spin_rate <= 5.
             or (args.discrete and not args.predict)):

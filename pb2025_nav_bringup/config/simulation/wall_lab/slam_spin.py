@@ -52,11 +52,12 @@ def low_mask(points, world):
     for x, y, X, Y, h in world.low_boxes:
         mask |= ((points[:, 0] >= x - .05) & (points[:, 0] <= X + .05) &
                  (points[:, 1] >= y - .05) & (points[:, 1] <= Y + .05) &
-                 (points[:, 2] > .01))
+                 (points[:, 2] > .01) & (points[:, 2] <= h + .02))
     return mask
 
 
-def drive_one_tick(arena, state, path, speed, spin_rate, gimbal_gain, gimbal_max_rate=3.):
+def drive_one_tick(arena, state, path, speed, spin_rate, gimbal_gain, gimbal_max_rate=3.,
+                   yaw_drift_per_m=0.):
     pos = state[1:3]
     i = int(np.argmin(np.linalg.norm(path - pos, axis=1)))
     tangent = path[min(i+10, len(path)-1)] - path[max(0, i-10)]
@@ -65,12 +66,17 @@ def drive_one_tick(arena, state, path, speed, spin_rate, gimbal_gain, gimbal_max
     tangent = tangent / np.linalg.norm(tangent)
     axis = np.arctan2(tangent[1], tangent[0]) - np.pi/2
     remaining = np.linalg.norm(path[-1] - pos)
-    moving = remaining > .05
+    moving = remaining > .05 and speed > 0.
     world_v = tangent * (speed if moving else 0.)
     body = np.array(rotate(*world_v, -state[3]))
-    spin = spin_rate if moving else 0.
-    rate = -state[6] + np.clip(gimbal_gain*wrap(axis-state[3]-state[7]), -1.2, 1.2)
-    rate = float(np.clip(rate, -gimbal_max_rate, gimbal_max_rate))
+    spin = (spin_rate if moving else 0.)
+    if moving and yaw_drift_per_m:
+        spin += yaw_drift_per_m * speed
+    if moving:
+        rate = -state[6] + np.clip(gimbal_gain*wrap(axis-state[3]-state[7]), -1.2, 1.2)
+        rate = float(np.clip(rate, -gimbal_max_rate, gimbal_max_rate))
+    else:
+        rate = 0.0
     return arena.step([*body, spin, rate], 1)[0], moving, axis
 
 
@@ -116,12 +122,21 @@ def run(opt):
                         arena, states[-1], path,
                         opt.speed if t >= 0 else 0.,
                         opt.spin_rate if t >= 0 else 0., opt.gimbal_gain,
-                        opt.gimbal_max_rate)
+                        opt.gimbal_max_rate,
+                        float(getattr(opt, 'wheel_yaw_drift_per_m', 0.)))
                     states.append(nxt)
                 states = np.array(states)
                 state = states[-1]
                 scan, counts = world.scan(states, pattern, noise, False)
                 p = lio.observe(k, states, scan, imu, compensate=False)
+                if p is not None:
+                    startup_ms = float(getattr(opt, 'startup_stale_ms', 0.))
+                    gap_ms = float(getattr(opt, 'pose_gap_ms', 0.))
+                    gap_at = float(getattr(opt, 'pose_gap_at', 2.0))
+                    if (startup_ms > 0 and 0. <= t < startup_ms/1000.):
+                        p = None
+                    elif gap_ms > 0 and gap_at <= t < gap_at + gap_ms/1000.:
+                        p = None
                 if p is not None:
                     stamps_delivered.append((k, float(p[0])))
                 frames.append(dict(
@@ -196,12 +211,21 @@ def run(opt):
     active_times = [fr['t'] for fr in active]
     moving_mask = (h[:, 0] >= (WARM*.05)) if active_times else np.zeros(len(h), bool)
     spin = h[moving_mask, 6]
-    axis_target = float(np.arctan2(path[-1][1]-path[0][1], path[-1][0]-path[0][0]) - np.pi/2)
-    axis_err = np.degrees(np.abs(np.array([
-        wrap(v-axis_target) for v in truth_lidar_yaw[moving_mask]])))
+    axis_err = []
+    for row in h[moving_mask]:
+        pos = row[1:3]
+        i = int(np.argmin(np.linalg.norm(path - pos, axis=1)))
+        tangent = path[min(i+10, len(path)-1)] - path[max(0, i-10)]
+        if np.linalg.norm(tangent) < 1e-9:
+            tangent = path[-1] - path[0]
+        axis_target = float(np.arctan2(tangent[1], tangent[0]) - np.pi/2)
+        axis_err.append(abs(np.degrees(wrap(float(row[3]) + float(row[7]) - axis_target))))
+    axis_err = np.asarray(axis_err, float)
+    max_gap_ms = round(1000*float(gaps.max()) if len(gaps) else 0., 2)
+    loc_pass = bool(len(delivered) == len(active) and max_gap_ms <= 125.)
     localization = dict(
         frames=len(active), lost=int(len(active)-len(delivered)),
-        max_gap_ms=round(1000*float(gaps.max()) if len(gaps) else 0., 2),
+        max_gap_ms=max_gap_ms, localization_pass=loc_pass,
         pos95=percentiles(loc_err, 95)[0], posmax=percentiles(loc_err, 100)[0],
         jump_max=percentiles(loc_jump, 100)[0],
         yaw95=percentiles(yaw_errs, 95)[0], base95=percentiles(base_errs, 95)[0],
@@ -265,7 +289,13 @@ def run(opt):
             variant=name, filter=mode, tf_delay_ms=delay_ms, predict=predict,
             min_hits=min_hits, project_z_min=z_min,
             spin_rate=opt.spin_rate, scene=opt.scene, seed=opt.seed,
-            scan_stride=opt.scan_stride, input_points_mean=float(np.mean(
+            scan_stride=opt.scan_stride,
+            pose_gap_ms=float(getattr(opt, 'pose_gap_ms', 0.)),
+            pose_gap_at=float(getattr(opt, 'pose_gap_at', 2.0)),
+            startup_stale_ms=float(getattr(opt, 'startup_stale_ms', 0.)),
+            wheel_yaw_drift_per_m=float(getattr(opt, 'wheel_yaw_drift_per_m', 0.)),
+            yaw_drift_total_deg=float(np.degrees(wrap(float(h[-1, 3]) - float(h[0, 3])))) if len(h) else None,
+            input_points_mean=float(np.mean(
                 [len(fr['points']) for fr in active])),
             **localization,
             kept_points_mean=float(np.mean(var['kept'])) if var['kept'] else 0.,
@@ -296,7 +326,9 @@ def run(opt):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--scene', choices=('low',), default='low')
+    parser.add_argument('--scene',
+                        choices=('low', 'low_chain', 'outer', 'chain_outer', 'chain_obstacle'),
+                        default='low')
     parser.add_argument('--spin-rate', type=float, default=3.)
     parser.add_argument('--speed', type=float, default=.20)
     parser.add_argument('--gimbal-gain', type=float, default=8.)
@@ -306,6 +338,10 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--bag', type=Path, required=True)
     parser.add_argument('--lio', type=Path, required=True)
+    parser.add_argument('--pose-gap-ms', type=float, default=0.)
+    parser.add_argument('--pose-gap-at', type=float, default=2.0)
+    parser.add_argument('--startup-stale-ms', type=float, default=0.)
+    parser.add_argument('--wheel-yaw-drift-per-m', type=float, default=0.)
     args = parser.parse_args()
     if not (0 <= args.spin_rate <= 5. and 0 < args.speed <= .30 and
             args.frames <= 330 and args.scan_stride >= 1):

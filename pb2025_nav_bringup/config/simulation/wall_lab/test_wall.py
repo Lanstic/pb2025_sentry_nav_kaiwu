@@ -35,6 +35,13 @@ class Checks(unittest.TestCase):
         np.testing.assert_allclose(xyz, [[.55, .15, .42], [0., 5.4, .42], [0., .15, 0]], atol=.02)
         self.assertEqual(list(counts), [1, 1, 0])
 
+    def test_chain_scene_offsets(self):
+        w = World('chain_obstacle', self.file)
+        self.assertLess(min(w.distance(*w.path.T)-.4), 0.)
+        o = World('chain_outer', self.file)
+        self.assertAlmostEqual(min(o.distance(*o.path.T)-.4), .15, places=5)
+        self.assertAlmostEqual(abs(o.path[-1][0]-(-2.32)) < .05, True)
+
     def test_low_obstacle_is_3d_and_obstacle_lane_is_clear(self):
         w = World('low', self.file)
         self.assertEqual(len(w.low_boxes), 1)

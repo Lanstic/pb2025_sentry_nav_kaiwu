@@ -8,7 +8,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 CASES = ('parallel', 'oblique', 'inner', 'outer', 'spin', 'plane', 'gap', 'tight',
-         'blocked', 'low', 'obstacle')
+         'blocked', 'low', 'obstacle', 'low_chain')
 # power2 global_costmap. Its one-metre outer strip is unknown.
 GLOBAL = np.array([-10.3384076, -1.70986515, 10.2615927, 6.59013497])
 RADIUS = .4
@@ -39,13 +39,29 @@ class World:
         self.low_boxes = []
         if name == 'obstacle':
             self.boxes.append((.25, 1.4, .75, 1.9))
+        elif name == 'chain_obstacle':
+            self.boxes.append((-1.9, -.35, -1.5, .25))
         elif name == 'low':
             self.low_boxes.append((-1.20, 1.8, -.90, 2.1, .08))
+        elif name == 'low_chain':
+            self.low_boxes.append((-1.20, 1.8, -.90, 2.1, .08))
+            self.low_boxes.append((-.95, .90, -.65, 1.25, .015))
         if name == 'outer':
             self.boxes.append((.55, -.65, 4.85, 1.45))
             a = np.linspace(np.pi, np.pi/2, 36)
             arc = np.c_[.55+.55*np.cos(a), 1.45+.55*np.sin(a)]
             self.path = np.vstack([line((0, 0), arc[0])[:-1], arc, line(arc[-1], (3., 2.))[1:]])
+        elif name == 'chain_outer':
+            # Right turn in the bag's visible sector: west, then a 60 deg
+            # clockwise arc followed by a short straight exit.
+            a = np.linspace(-np.pi/2, -5*np.pi/6, 36)
+            arc = np.c_[-1.2+.6*np.cos(a), .6+.6*np.sin(a)]
+            self.path = np.vstack([line((0, 0), (-1.2, 0.))[:-1], arc,
+                                   line(arc[-1], (-2.32, 1.34))[1:]])
+        elif name == 'low_chain':
+            self.path = line((0, 0), (-2.8, 0.))
+        elif name == 'chain_obstacle':
+            self.path = line((0, 0), (-2.8, .8))
         elif top == 2.80:
             a = np.linspace(0., np.pi/2, 42)
             arc = np.c_[-.65+.65*np.cos(a), 1.6+.65*np.sin(a)]
@@ -88,7 +104,7 @@ class World:
         return np.select([r <= .025, r <= .4, r <= .85],
                          [254, 253, 252*np.exp(-4*(r-.4))], 0).astype('u1')
 
-    def scan(self, states, pattern, rng, degraded):
+    def scan(self, states, pattern, rng, degraded, noise_scale=1.0):
         # The archived XYZ directions are already rotated by the SDK. Only
         # remove the old translation, never apply the installation rotation twice.
         dt, dx, dy, dz, lines = pattern
@@ -132,18 +148,21 @@ class World:
         keep = (dist > .10) & (rng.random(len(dt)) < np.clip(incidence*5, .1, .985))
         if degraded:
             keep &= (axis == 2) | ((axis == 0) & (u > 0))
-        r = dist+rng.normal(size=len(dt))*(.008+.008*(1-incidence))
+        r = dist+rng.normal(size=len(dt))*(.008+.008*(1-incidence))*noise_scale
         xyz = np.stack([dx*r, dy*r, dz*r], axis=1)+MOUNT
+        # Floor/ceiling intersections are exactly z=0/3; remove round-off
+        # below the base plane so the production z>=0 cylinder check sees them.
+        xyz[np.abs(xyz[:, 2]) < 1e-12, 2] = 0.
         valid = keep & (np.linalg.norm(xyz, axis=1) >= .5)
         counts = np.bincount(axis[valid], minlength=3)
         return (dt[keep], xyz[keep], lines[keep]), counts
 
 
-def patterns(path):
+def patterns(path, limit=330, offset=10):
     db = sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro&immutable=1', uri=True)
     sql = """SELECT data FROM messages JOIN topics ON topics.id=messages.topic_id
-             WHERE topics.name='/livox/lidar' ORDER BY messages.timestamp LIMIT 330 OFFSET 10"""
-    for raw, in db.execute(sql):
+             WHERE topics.name='/livox/lidar' ORDER BY messages.timestamp LIMIT ? OFFSET ?"""
+    for raw, in db.execute(sql, (limit, offset)):
         assert raw[:2] == b'\x00\x01' and raw[16:29] == b'front_mid360\0'
         n, = struct.unpack_from('<I', raw, 52)
         assert len(raw) in (55+n*20, 56+n*20)

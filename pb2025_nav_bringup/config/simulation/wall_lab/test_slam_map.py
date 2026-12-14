@@ -11,6 +11,19 @@ from slam_map import (
 )
 
 
+def test_low_mask_bounds_height():
+    import os
+    os.environ.setdefault('WALL_BUILD', '/tmp/unused-wall-build')
+    from slam_spin import low_mask
+    with tempfile.TemporaryDirectory() as d:
+        world = World('low_chain', Path(d)/'world.sdf')
+        low = world.low_boxes[1]
+        x, y = (low[0]+low[2])/2, (low[1]+low[3])/2
+        pts = np.array([[x, y, .015], [x, y, .5], [x, y, 3.0]])
+        self_mask = low_mask(pts, world)
+        assert list(self_mask) == [True, False, False]
+
+
 def test_self_filter_cylinder_and_ground_order():
     pts = np.array([
         [0., 0., .5],       # body cylinder -> removed

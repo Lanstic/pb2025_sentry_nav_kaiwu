@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Run the full-chain single-variable matrix and aggregate summary.json rows."""
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_BAG = ('/home/whiper/ros_ws/pb2025_loopback_ws/diagnostics/'
+               'jetson_static_20261209_214830/bag/bag_0.db3')
+
+
+def common(goal_distance):
+    return ['--filter', 'full', '--min-height', '-0.35',
+            '--spin-rate', '3', '--max-total-wz', '3', '--gimbal-max-rate', '8',
+            '--scan-noise-scale', '0', '--scan-stride', '16',
+            '--slam-min-travel', '0', '--slam-min-heading', '0',
+            '--goal-distance', str(goal_distance)]
+
+
+def configs():
+    rows = []
+    # Phase 1 filter/min_height sweep on low_chain.
+    for mode in ('raw', 'cylinder', 'ground', 'full'):
+        a = common(2.8)
+        a[a.index('full')] = mode
+        rows.append(dict(name=f'p1_filter_{mode}', group='filter',
+                         scene='low_chain', args=a, trial=22, timeout=21))
+    a = common(2.8)
+    a[a.index('-0.35')] = '0.02'
+    rows.append(dict(name='p1_height_002', group='filter',
+                     scene='low_chain', args=a, trial=22, timeout=21))
+    # Phase 1 spin clamp sweep on obstacle detour scene.
+    for wz in (1.5, 3.0):
+        a = common(2.8)
+        a[a.index('--max-total-wz') + 1] = str(wz)
+        rows.append(dict(name=f'p1_maxwz_{str(wz).replace(".", "")}',
+                         group='spin', scene='chain_obstacle', args=a,
+                         trial=22, timeout=21))
+    # Phase 1 gimbal relative-rate sweep on right-turn scene.
+    for rate in (8, 3, 0.8):
+        a = common(2.65)
+        a[a.index('8')] = str(rate)
+        rows.append(dict(name=f'p1_gimbal_{str(rate).replace(".", "")}',
+                         group='gimbal', scene='chain_outer', args=a,
+                         trial=22, timeout=21))
+    # Phase 2 fault injections on the full chain.
+    a = common(2.8) + ['--startup-stale-ms', '300']
+    rows.append(dict(name='p2_startup_stale_300', group='fault_delay',
+                     scene='low_chain', args=a, trial=22, timeout=21))
+    a = common(2.8) + ['--stall-ms', '300', '--stall-at', '2.5', '--stall-scan']
+    rows.append(dict(name='p2_dds_stall_300', group='fault_delay',
+                     scene='low_chain', args=a, trial=22, timeout=21))
+    for name, extra in (
+            ('p2_wheel_base_spin0', []),
+            ('p2_wheel_yaw_feedback_26', ['--wheel-feedback-yaw-scale', '2.6']),
+            ('p2_wheel_yaw_drift', ['--wheel-yaw-drift-per-m', '0.12']),
+            ('p2_wheel_scale_130', ['--wheel-scale', '1.3'])):
+        a = common(2.8)
+        a[a.index('3')] = '0'  # spin_rate
+        a += extra
+        rows.append(dict(name=name, group='fault_wheel', scene='low_chain',
+                         args=a, trial=20, timeout=19))
+    return rows
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('out', type=Path)
+    ap.add_argument('--groups', default='filter,spin,gimbal,fault_delay,fault_wheel')
+    ap.add_argument('--only', default='')
+    ap.add_argument('--bag', type=Path, default=Path(DEFAULT_BAG))
+    ap.add_argument('--domain-base', type=int, default=181)
+    args = ap.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    groups = set(args.groups.split(','))
+    only = set(filter(None, args.only.split(',')))
+    selected = [c for c in configs() if c['group'] in groups
+                and (not only or c['name'] in only)]
+    results = []
+    for idx, cfg in enumerate(selected):
+        run_out = out / cfg['name']
+        cmd = [sys.executable, str(HERE / 'full_chain_lab.py'), '--out', str(run_out),
+               '--scene', cfg['scene'], *cfg['args'],
+               '--max-trial-s', str(cfg['trial']),
+               '--goal-timeout-s', str(cfg['timeout']),
+               '--bag', str(args.bag)]
+        env = os.environ.copy()
+        env.update(ROS_DOMAIN_ID=str(args.domain_base + (idx % 8)),
+                   IGN_PARTITION=f'fc_{cfg["name"]}',
+                   ROS_LOCALHOST_ONLY='1', RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
+        log_path = out / (cfg['name'] + '.log')
+        t0 = time.monotonic()
+        print(f'[{idx+1}/{len(selected)}] {cfg["name"]} start', flush=True)
+        try:
+            with log_path.open('w') as log:
+                proc = subprocess.run(cmd, env=env, cwd=HERE, stdout=log,
+                                      stderr=subprocess.STDOUT, timeout=90)
+            row = json.loads((run_out / 'summary.json').read_text()) if (run_out / 'summary.json').exists() else {}
+            row.update(name=cfg['name'], group=cfg['group'], returncode=proc.returncode,
+                       wall_s=round(time.monotonic() - t0, 2))
+        except Exception as exc:
+            row = dict(name=cfg['name'], group=cfg['group'], error=str(exc),
+                       wall_s=round(time.monotonic() - t0, 2))
+        results.append(row)
+        print(f'[{idx+1}/{len(selected)}] {cfg["name"]} done '
+              f'status={row.get("action_status")} pass={row.get("pass")} '
+              f'wall={row.get("wall_s")} err={row.get("error", "")}', flush=True)
+        with (out / 'metrics.csv').open('w') as f:
+            keys = []
+            for r in results:
+                for k in r:
+                    if k not in keys:
+                        keys.append(k)
+            writer = csv.DictWriter(f, fieldnames=keys, lineterminator='\n')
+            writer.writeheader()
+            for r in results:
+                writer.writerow({k: ('' if v is None else v) for k, v in r.items()})
+        (out / 'summary.json').write_text(json.dumps(results, indent=2, default=str) + '\n')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

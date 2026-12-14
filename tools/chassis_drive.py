@@ -84,8 +84,16 @@ class ChassisDrive(Node):
         # 好处：50 Hz、无 TF 延迟（TF 在本机常滞后 150~300 ms），且与固件内部定义一致
         self.declare_parameter('joint_topic', '/serial/gimbal_joint_state')
         self.declare_parameter('use_joint_yaw', True)
+        # 下位机 fix/chassis-motion-telemetry (ad96f5a) 已关闭 USB 速度二次旋转
+        # (CHASSIS_USB_FRAME_ROTATE=0)，要求上位机给出车体系速度。fake_vel_transform
+        # 将 Nav2 的底盘系指令 R(-q) 转到 robot_base_frame(云台系)，本继电器在这里
+        # 用同一相对关节角 R(+q) 还原到车体系后再下发，避免云台独立转动时方向偏转。
+        self.declare_parameter('compensate_gimbal_frame', True)
+        self.compensate_gimbal_frame = bool(
+            self.get_parameter('compensate_gimbal_frame').value)
 
         self.cmd = Twist()
+        self.joint_rel = None
         self.cmd_t = None
         self.cmd_world = None      # 世界系线速度（底盘旋转时保持不变）
         self.yaw_now = None
@@ -135,6 +143,7 @@ class ChassisDrive(Node):
             ins = msg.position[names.index('gimbal_yaw_joint')]
             rel = msg.position[names.index('gimbal_yaw_odom_joint')]
             self.yaw_now = wrap(ins - rel)
+            self.joint_rel = float(rel)
             self.yaw_from_joint = True
 
     def update_yaw(self):
@@ -222,8 +231,15 @@ class ChassisDrive(Node):
             out.linear.x = wx * c + wy * s_
             out.linear.y = -wx * s_ + wy * c
         else:
-            out.linear.x = float(self.cmd.linear.x)
-            out.linear.y = float(self.cmd.linear.y)
+            vx_in = float(self.cmd.linear.x)
+            vy_in = float(self.cmd.linear.y)
+            rel = getattr(self, 'joint_rel', None)
+            if (bool(getattr(self, 'compensate_gimbal_frame', False))
+                    and rel is not None and math.isfinite(rel)):
+                c, s_ = math.cos(rel), math.sin(rel)
+                vx_in, vy_in = vx_in * c - vy_in * s_, vx_in * s_ + vy_in * c
+            out.linear.x = vx_in
+            out.linear.y = vy_in
 
         if not math.isfinite(wz_in) or abs(wz_in) > 2.0:
             if not self.bad_input_logged:
