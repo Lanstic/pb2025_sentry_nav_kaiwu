@@ -149,7 +149,6 @@ def generate_launch_description():
         parameters=[
             configured_params,
             {"prior_pcd.enable": False},
-            {"pcd_save.pcd_save_en": True},
         ],
         arguments=["--ros-args", "--log-level", log_level],
     )
