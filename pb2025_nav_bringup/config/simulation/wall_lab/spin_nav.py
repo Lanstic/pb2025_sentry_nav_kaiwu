@@ -15,16 +15,17 @@ TICKS = 10
 PERIOD = DT*TICKS
 START = 2.4
 FIELDS = ('t x y yaw vx vy wz q axis_ref vx_cmd vy_cmd wz_cmd vx_body vy_body '
-          'clearance cross_track axis_error phase_error velocity_error peak_speed min_gap').split()
+          'clearance cross_track axis_error phase_error velocity_error peak_speed min_gap '
+          'gimbal_rate').split()
 
 
-def spin(t, speed, profile):
+def spin(t, speed, profile, rate=5.):
     u = np.clip((t-.5)/1.2, 0., 1.)
     if profile == 'off':
         return 0.
     if u < 1. or profile == 'fixed':
-        return 5.*u**3
-    return 4.+(1.-min(speed/5., 1.))**.4
+        return rate*u**3
+    return rate*(.8+.2*(1.-min(speed/5., 1.))**.4)
 
 
 def transform(v, yaw, q, wz, age, predict, discrete=False):
@@ -115,8 +116,9 @@ def run(opt):
                     desired = planner.step(np.r_[pos, obs[4:6], pos], path[i:i+98],
                                            costmap(world, pos))
             v += clip(opt.alpha*(clip(desired, .30)-v), .8*PERIOD)
-            wz = spin(s[0], np.linalg.norm(v), opt.profile)
-            rate = -s[6]+np.clip(7*wrap(axis-s[3]-s[7]), -1.2, 1.2)
+            wz = spin(s[0], np.linalg.norm(v), opt.profile, opt.spin_rate)
+            rate = -s[6]+np.clip(opt.gimbal_gain*wrap(axis-s[3]-s[7]), -1.2, 1.2)
+            rate = float(np.clip(rate, -opt.gimbal_max_rate, opt.gimbal_max_rate))
             block, applied, body = drive(arena, v, obs, s, wz, rate, opt)
             history.extend(block)
             end = block[-1]
@@ -125,7 +127,7 @@ def run(opt):
             axis_err = np.degrees(wrap(end[3]+end[7]-axis))
             rows.append([*end, axis, *v, wz, *body, gaps[-1], cross, axis_err,
                          angle_error(applied, v), angle_error(end[4:6], v),
-                         np.linalg.norm(block[:, 4:6], axis=1).max(), gaps.min()])
+                         np.linalg.norm(block[:, 4:6], axis=1).max(), gaps.min(), rate])
             if gaps.min() <= 0:
                 break
             still = d <= .035 and np.linalg.norm(end[4:6]) < .02
@@ -144,23 +146,29 @@ def run(opt):
     def p95(x):
         x = x[np.isfinite(x)]
         return float(np.percentile(abs(x), 95)) if len(x) else None
-    metrics = dict(scene=opt.scene, profile=opt.profile, predict=opt.predict, live_joint=opt.live_joint,
+    metrics = dict(scene=opt.scene, profile=opt.profile, spin_rate=opt.spin_rate,
+                   predict=opt.predict, live_joint=opt.live_joint,
+                   gimbal_gain=opt.gimbal_gain, gimbal_max_rate=opt.gimbal_max_rate,
                    delay_ms=opt.delay_ms, discrete=opt.discrete, alpha=opt.alpha, t=end[0], settled=settled >= 10,
                    goal_m=np.linalg.norm(end[1:3]-path[-1]), gap_m=data.min_gap.min(),
                    cross95_m=p95(a.cross_track), speed_max=data.peak_speed.max(),
                    speed_mean=np.hypot(a.vx, a.vy).mean(), wz_mean=a.wz.mean(),
                    wz_max=a.wz.max(), wz_error_max=abs(a.wz-a.wz_cmd).max(),
                    axis95_deg=p95(a.axis_error), phase95_deg=p95(a.phase_error),
-                   velocity95_deg=p95(a.velocity_error))
+                   velocity95_deg=p95(a.velocity_error),
+                   gimbal_rate_max=float(np.max(np.abs(data.gimbal_rate))))
     (out/'summary.json').write_text(json.dumps(metrics, indent=2, allow_nan=False)+'\n')
     print(metrics)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('scene', choices=('parallel', 'inner', 'outer'))
+    parser.add_argument('scene', choices=('parallel', 'inner', 'outer', 'obstacle'))
     parser.add_argument('out', type=Path)
     parser.add_argument('--profile', choices=('off', 'fixed', 'curve'), default='fixed')
+    parser.add_argument('--spin-rate', type=float, default=5.)
+    parser.add_argument('--gimbal-gain', type=float, default=7.)
+    parser.add_argument('--gimbal-max-rate', type=float, default=8.)
     parser.add_argument('--delay-ms', choices=range(0, 201, 5), type=int, default=40)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--live-joint', action='store_true')
@@ -168,6 +176,7 @@ if __name__ == '__main__':
     parser.add_argument('--discrete', action='store_true')
     parser.add_argument('--alpha', type=float, default=1.)
     args = parser.parse_args()
-    if not 0 < args.alpha <= 1 or (args.discrete and not args.predict):
-        parser.error('alpha must be in (0,1] and --discrete requires --predict')
+    if (not 0 < args.alpha <= 1 or not 0 < args.spin_rate <= 5.
+            or (args.discrete and not args.predict)):
+        parser.error('alpha must be in (0,1], spin rate in (0,5] and --discrete requires --predict')
     run(args)

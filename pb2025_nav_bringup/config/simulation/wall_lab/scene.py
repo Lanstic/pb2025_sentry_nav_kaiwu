@@ -7,7 +7,8 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-CASES = ('parallel', 'oblique', 'inner', 'outer', 'spin', 'plane', 'gap', 'tight', 'blocked')
+CASES = ('parallel', 'oblique', 'inner', 'outer', 'spin', 'plane', 'gap', 'tight',
+         'blocked', 'low', 'obstacle')
 # power2 global_costmap. Its one-metre outer strip is unknown.
 GLOBAL = np.array([-10.3384076, -1.70986515, 10.2615927, 6.59013497])
 RADIUS = .4
@@ -30,10 +31,16 @@ def line(a, b):
 class World:
     def __init__(self, name, file):
         self.name = name
-        right = {'oblique': 1.35, 'outer': 4.8, 'tight': .45}.get(name, .55)
+        right = {'oblique': 1.35, 'outer': 4.8, 'tight': .45, 'obstacle': 2.2}.get(name, .55)
         top = 2.80 if name in ('spin', 'inner', 'gap') else 5.4
+        bottom = (-5., -.75, 5., -.55) if name == 'obstacle' else (-5., -.75, 5., -.65)
         self.boxes = [(-5., -.65, -4.9, 5.6), (right, -.65, right+.1, 5.6),
-                      (-5., -.75, 5., -.65), (-5., top, 5., top+.1)]
+                      bottom, (-5., top, 5., top+.1)]
+        self.low_boxes = []
+        if name == 'obstacle':
+            self.boxes.append((.25, 1.4, .75, 1.9))
+        elif name == 'low':
+            self.low_boxes.append((-1.20, 1.8, -.90, 2.1, .08))
         if name == 'outer':
             self.boxes.append((.55, -.65, 4.85, 1.45))
             a = np.linspace(np.pi, np.pi/2, 36)
@@ -60,11 +67,21 @@ class World:
                 ele = ET.SubElement(link, kind, name='box')
                 box = ET.SubElement(ET.SubElement(ele, 'geometry'), 'box')
                 ET.SubElement(box, 'size').text = f'{X-x} {Y-y} 3'
+        for k, (x, y, X, Y, h) in enumerate(self.low_boxes):
+            model = ET.SubElement(sdf.find('world'), 'model', name=f'low{k}')
+            ET.SubElement(model, 'static').text = 'true'
+            ET.SubElement(model, 'pose').text = f'{(x+X)/2} {(y+Y)/2} {h/2} 0 0 0'
+            link = ET.SubElement(model, 'link', name='box')
+            for kind in ['collision', 'visual']:
+                ele = ET.SubElement(link, kind, name='box')
+                box = ET.SubElement(ET.SubElement(ele, 'geometry'), 'box')
+                ET.SubElement(box, 'size').text = f'{X-x} {Y-y} {h}'
         sdf.write(file)
 
     def distance(self, x, y):
+        rects = self.boxes + [b[:4] for b in self.low_boxes]
         return np.minimum.reduce([np.hypot(x-np.clip(x, a, c), y-np.clip(y, b, d))
-                                  for a, b, c, d in self.boxes])
+                                  for a, b, c, d in rects])
 
     def grid(self, pos):
         r = self.distance(pos[0]+GRID[None, :], pos[1]+GRID[:, None])
@@ -94,6 +111,23 @@ class World:
                 hit = (enter > 0) & (enter <= leave) & (enter < dist)
                 axis[hit] = (ty > tx)[hit]
                 dist[hit] = enter[hit]
+            for a, b, c, d, h in self.low_boxes:
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    def slab(origin, direction, lo, hi):
+                        safe = np.where(np.abs(direction) < 1e-12,
+                                        np.copysign(1e-12, np.where(direction < 0, -1., 1.)),
+                                        direction)
+                        t1, t2 = (lo-origin)/safe, (hi-origin)/safe
+                        return np.minimum(t1, t2), np.maximum(t1, t2)
+                    tx0, tx1 = slab(x, u, a, c)
+                    ty0, ty1 = slab(y, v, b, d)
+                    tz0, tz1 = slab(MOUNT[2], dz, 0., h)
+                    enter = np.maximum.reduce([tx0, ty0, tz0])
+                    leave = np.minimum.reduce([tx1, ty1, tz1])
+                    hits = (enter > 0) & (enter <= leave) & (enter < dist)
+                    choose = np.argmax(np.stack([tx0, ty0, tz0], axis=0), axis=0)
+                    axis[hits] = choose[hits]
+                    dist[hits] = enter[hits]
         incidence = np.abs(np.choose(axis, [u, v, dz]))
         keep = (dist > .10) & (rng.random(len(dt)) < np.clip(incidence*5, .1, .985))
         if degraded:

@@ -16,6 +16,9 @@ def test_profile():
     assert spin(2., 0., 'curve') == 5.
     assert spin(2., 5., 'curve') == 4.
     assert spin(2., .30, 'off') == 0.
+    assert spin(2., .30, 'fixed', 3.) == 3.
+    assert spin(2., .30, 'curve', 3.) == pytest.approx(3*(.8+.2*.94**.4))
+    assert spin(2., .30, 'off', 3.) == 0.
 
 
 @pytest.mark.parametrize('wz', [-5., 0., 5.])

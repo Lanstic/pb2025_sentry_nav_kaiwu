@@ -21,7 +21,10 @@ class Checks(unittest.TestCase):
         for case in CASES:
             w = World(case, self.file)
             margin = w.distance(*w.path.T)-.4
-            self.assertAlmostEqual(min(margin), .05 if case == 'tight' else .15, places=5)
+            if case == 'obstacle':
+                self.assertLess(min(margin), 0.)
+            else:
+                self.assertAlmostEqual(min(margin), .05 if case == 'tight' else .15, places=5)
             self.assertEqual(w.grid(np.zeros(2)).shape, (100, 100))
 
     def test_rays(self):
@@ -31,6 +34,23 @@ class Checks(unittest.TestCase):
         (_, xyz, _), counts = w.scan(np.zeros((11, 8)), pattern, np.random.default_rng(1), False)
         np.testing.assert_allclose(xyz, [[.55, .15, .42], [0., 5.4, .42], [0., .15, 0]], atol=.02)
         self.assertEqual(list(counts), [1, 1, 0])
+
+    def test_low_obstacle_is_3d_and_obstacle_lane_is_clear(self):
+        w = World('low', self.file)
+        self.assertEqual(len(w.low_boxes), 1)
+        self.assertGreaterEqual(min(w.distance(*w.path.T)-.4), .15-1e-9)
+        # A downward ray over the low box must hit its 80 mm top, not the floor.
+        low = w.low_boxes[0]
+        pattern = (np.array([0]), np.array([0.]), np.array([0.]), np.array([-1.]), np.zeros(1))
+        # Place the chassis so the lidar origin is over the box top.
+        s = np.zeros((11, 8))
+        s[:, 1] = (low[0] + low[2]) / 2
+        s[:, 2] = (low[1] + low[3]) / 2 - .15
+        (_, xyz, _), _ = w.scan(s, pattern, np.random.default_rng(2), False)
+        self.assertAlmostEqual(float(xyz[0, 2]), low[4], delta=.03)
+        o = World('obstacle', self.file)
+        self.assertLess(min(o.distance(*o.path.T)-.4), 0.)
+        self.assertTrue(any(.25 <= a < c <= .75 and 1.4 <= b < d <= 1.9 for a, b, c, d in o.boxes))
 
     def test_cdr(self):
         data = serialize(([0, 48_000_000], [[1., 2., 3.], [4., 5., 6.]], [1, 2]), 10)
