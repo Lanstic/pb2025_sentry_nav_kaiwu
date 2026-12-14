@@ -107,3 +107,25 @@ def test_stationary_window_resets_on_stale_jump_or_stamp_regression():
         assert accepted
         assert not gate.update(1.30, 4, distance, 0., 0., fresh, stamp=stamp)
         assert not gate.update(1.35, 4, .05, 0., 0., True, stamp=27)
+
+
+@pytest.mark.parametrize('age', [None, -.05, .31])
+def test_spin_cannot_outlive_a_valid_input(age):
+    from types import SimpleNamespace as Obj
+    from chassis_drive import ChassisDrive, Twist
+    from rclpy.time import Time
+
+    values = dict(mode='spin', world_hold=False, input_timeout=.3, spin_rate=3.,
+                  spin_stop_delay=1., spin_when_moving_only=True, spin_move_threshold=.05,
+                  spin_slew_rate=1.5, max_total_wz=3., max_linear_speed=.5,
+                  linear_command_scale=.7)
+    messages = []
+    node = Obj(get_clock=lambda: Obj(now=lambda: Time(seconds=10.)),
+               get_parameter=lambda k: Obj(value=values[k]), cmd=Twist(),
+               cmd_t=None if age is None else Time(seconds=10.-age),
+               pub=Obj(publish=messages.append), spin_latch=True, wz_spin=3.,
+               tick_t=None, spin_t=None, bad_input_logged=False)
+    node.cmd.linear.y = .2
+    ChassisDrive.tick(node)
+    assert messages == [Twist()]
+    assert not node.spin_latch and node.wz_spin == 0. and node.wz_out == 0.

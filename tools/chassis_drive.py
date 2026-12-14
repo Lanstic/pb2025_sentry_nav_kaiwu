@@ -202,23 +202,28 @@ class ChassisDrive(Node):
         # 1) 上游超过 input_timeout 没消息就不能继续用旧值（实车出现过锁存一条
         #    异常 wz≈1.2 后节点一直发 1.5 rad/s，车被持续打转）
         # 2) 有限性/幅值校验，异常按 0
-        fresh = (self.cmd_t is not None and
-                 (self.get_clock().now() - self.cmd_t).nanoseconds * 1e-9
-                 <= float(self.get_parameter('input_timeout').value))
-        wz_in = 0.0
-        if fresh:
-            wz_in = float(self.cmd.angular.z)
-            # 只对已转换到世界系的缓存指令执行逆旋转。
-            # 上游输入已在底盘系，关闭保持或缺少配对航向时直接使用原向量。
-            if (bool(self.get_parameter('world_hold').value)
-                    and self.cmd_world is not None and self.yaw_now is not None):
-                wx, wy = self.cmd_world
-                c, s_ = math.cos(self.yaw_now), math.sin(self.yaw_now)
-                out.linear.x = wx * c + wy * s_
-                out.linear.y = -wx * s_ + wy * c
-            else:
-                out.linear.x = float(self.cmd.linear.x)
-                out.linear.y = float(self.cmd.linear.y)
+        age = ((self.get_clock().now() - self.cmd_t).nanoseconds * 1e-9
+               if self.cmd_t is not None else -1.)
+        if not 0. <= age <= float(self.get_parameter('input_timeout').value):
+            # A timeout or clock rollback overrides the spin latch and heading loop.
+            self.spin_latch = False
+            self.tick_t = self.spin_t = None
+            self.wz_out = self.wz_spin = 0.
+            self.cmd_t = None
+            self.pub.publish(out)
+            return
+        wz_in = float(self.cmd.angular.z)
+        # 只对已转换到世界系的缓存指令执行逆旋转。
+        # 上游输入已在底盘系，关闭保持或缺少配对航向时直接使用原向量。
+        if (bool(self.get_parameter('world_hold').value)
+                and self.cmd_world is not None and self.yaw_now is not None):
+            wx, wy = self.cmd_world
+            c, s_ = math.cos(self.yaw_now), math.sin(self.yaw_now)
+            out.linear.x = wx * c + wy * s_
+            out.linear.y = -wx * s_ + wy * c
+        else:
+            out.linear.x = float(self.cmd.linear.x)
+            out.linear.y = float(self.cmd.linear.y)
 
         if not math.isfinite(wz_in) or abs(wz_in) > 2.0:
             if not self.bad_input_logged:
