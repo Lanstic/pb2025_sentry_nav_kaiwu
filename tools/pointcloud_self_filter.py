@@ -11,7 +11,7 @@
           半径 R = 0.50 m
           高度 z ∈ [0.0, 1.0] m（相对地面，即 base_footprint 的 z）
 
-圆柱外另按近场地面拟合过滤。与地面高度差在噪声带内的矮物仍有漏检风险。
+圆柱外分别拟合 2 m 内地面与延伸至 3.2 m 的走廊地面。与地面高度差在噪声带内的矮物仍有漏检风险。
 
 实现要点
 --------
@@ -38,9 +38,19 @@ import tf2_ros
 
 def ground_mask(x, y, z):
     """Fit near-field floor in metres relative to the chassis. Fail closed."""
-    result = np.zeros(z.shape, dtype=bool)
     r2 = x*x + y*y
-    candidates = np.flatnonzero((r2 > .5**2) & (r2 <= 2.**2) & (np.abs(z) < .025))
+    near = _fit_ground(x, y, z, r2, 2.)
+    outer = (r2 > 2.**2) & (r2 <= 3.2**2) & (np.abs(z) < .025)
+    if outer.any():
+        # Extend support without changing the near-field plane or its masking.
+        corridor = _fit_ground(x, y, z, r2, 3.2)
+        near[outer] = corridor[outer]
+    return near
+
+
+def _fit_ground(x, y, z, r2, radius):
+    result = np.zeros(z.shape, dtype=bool)
+    candidates = np.flatnonzero((r2 > .5**2) & (r2 <= radius**2) & (np.abs(z) < .025))
     if len(candidates) < 20:
         return result
     # Bound the fit and the neighbourhood search even on dense scans.
@@ -78,7 +88,7 @@ def ground_mask(x, y, z):
         result[idx] = (nearby.sum(axis=1) >= 3) & (np.abs(residual) <= .014)
     # Preserve the upper return on a step even if it fits the noisy floor.
     # Check all neighbours, including those just outside the fit band.
-    low = np.flatnonzero((r2 <= 2.1**2) & (np.abs(z) < .06))
+    low = np.flatnonzero((r2 <= (radius+.1)**2) & (np.abs(z) < .06))
     if len(low) > 1024:
         return np.zeros_like(result)
     possible = np.flatnonzero(result)
@@ -118,6 +128,7 @@ class SelfFilter(Node):
         self.sub = self.create_subscription(
             PointCloud2, str(self.get_parameter("input_topic").value), self.on_cloud, qos)
         self.stats = [0, 0]
+        self.startup_wait = 0
         self.create_timer(10.0, self.report)
         self.get_logger().info(
             "self-filter: r=%.2fm z=[%.2f, %.2f]m" % (self.radius, self.z_min, self.z_max))
@@ -171,7 +182,18 @@ class SelfFilter(Node):
         inside = (r2 <= self.radius ** 2) & (dz >= self.z_min) & (dz <= self.z_max)
         keep = ~inside
         if self.get_parameter("filter_ground").value:
-            keep &= ~ground_mask(x-cx, y-cy, dz)
+            ground = ground_mask(x-cx, y-cy, dz)
+            # SLAM keeps its first scan while stationary. If enough near-floor
+            # points exist but none can be classified, wait for a better seed.
+            # Bound the delay to five input frames. Never clear uncertain points.
+            if self.startup_wait < 5 and not ground[r2 <= 2.**2].any():
+                candidates = (r2 > .5**2) & (r2 <= 2.**2) & (np.abs(dz) < .025)
+                if np.count_nonzero(candidates) >= 20:
+                    self.startup_wait += 1
+                    self.get_logger().warning("Unconfirmed initial floor, deferring SLAM scan")
+                    return
+            keep &= ~ground
+        self.startup_wait = 5
 
         self.stats[0] += keep.size
         self.stats[1] += int((~keep).sum())

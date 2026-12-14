@@ -100,3 +100,77 @@ def test_initial_scan_waits_for_center_transform():
               data=bytes(12))
     SelfFilter.on_cloud(node, msg)
     assert not published
+
+
+def projection_fixture():
+    from types import SimpleNamespace as Obj
+    from sensor_msgs.msg import PointCloud2, PointField
+    from pointcloud_self_filter import SelfFilter
+
+    published = []
+    node = Obj(robot_center=lambda *_: (0., 0., 0.), pub=Obj(publish=published.append),
+               get_logger=lambda: Obj(warning=lambda *args, **kwargs: None),
+               get_parameter=lambda _: Obj(value=True), radius=.5, z_min=0., z_max=1.,
+               stats=[0, 0], startup_wait=0)
+
+    def feed(points):
+        msg = PointCloud2(height=1, width=points.shape[1], point_step=12,
+                          row_step=12*points.shape[1])
+        msg.fields = [PointField(name=k, offset=i*4, datatype=PointField.FLOAT32, count=1)
+                      for i, k in enumerate('xyz')]
+        msg.data = points.T.astype('<f4').tobytes()
+        SelfFilter.on_cloud(node, msg)
+
+    return feed, published
+
+
+def test_first_rejected_fit_is_not_a_slam_seed():
+    # A 28 mm intercept exceeds the 22 mm gate despite plausible local heights.
+    x, y, z = floor()
+    rejected = np.vstack([x, y, .028-.020*y])
+    assert not ground_mask(*rejected).any()
+    feed, published = projection_fixture()
+    feed(rejected)
+    assert not published
+    wall = np.array([[-.75], [0.], [.8]])
+    feed(np.hstack([floor(), wall]))
+    assert len(published) == 1 and published[0].width == 1
+    feed(rejected)
+    assert len(published) == 2 and published[1].width == len(x)
+
+
+def test_unsupported_scene_is_not_silently_erased():
+    feed, published = projection_fixture()
+    points = floor()
+    points[2] = .020
+    for _ in range(6):
+        feed(points)
+    assert published and all(m.width == points.shape[1] for m in published)
+    feed, published = projection_fixture()
+    feed(np.array([[-.75], [0.], [.8]]))
+    assert len(published) == 1 and published[0].width == 1
+
+
+def test_corridor_floor_beyond_two_metres_preserves_walls_and_low_tops():
+    x, y = np.meshgrid(np.arange(-.65, .66, .13), np.arange(1.8, 3.01, .12))
+    z = -.002*y + .003*np.sin(4*x)
+    corridor = np.vstack([x.ravel(), y.ravel(), z.ravel()])
+    far = corridor[1] > 2.10
+    assert ground_mask(*corridor)[far].all()
+    bx, by = np.meshgrid([-.04, 0., .04], [2.45, 2.49, 2.53])
+    top = np.vstack([bx.ravel(), by.ravel(), np.full(9, .005)])
+    wall = np.array([[.75], [2.4], [.5]])
+    outside = (abs(corridor[0]) > .06) | (abs(corridor[1]-2.49) > .06)
+    scene = np.hstack([corridor[:, outside], top, wall])
+    assert not ground_mask(*scene)[-10:].any()
+
+
+def test_far_fit_does_not_change_near_decisions():
+    near = floor()
+    near[1] *= .9
+    far = near.copy()
+    far[1] += 1.65
+    far[2] += .016
+    expected = ground_mask(*near)
+    joined = ground_mask(*np.hstack([near, far]))
+    np.testing.assert_array_equal(joined[:near.shape[1]], expected)
