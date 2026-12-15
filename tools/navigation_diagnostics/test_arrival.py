@@ -132,6 +132,74 @@ def test_stationary_window_resets_on_stale_jump_or_stamp_regression():
         assert not gate.update(1.35, 4, .05, 0., 0., True, stamp=27)
 
 
+def test_freshness_gate_requires_recent_receive_and_stamp():
+    from chassis_drive import fresh_samples
+
+    now_ns = int(10. * 1e9)
+    fresh = [(9.95, int(9.95 * 1e9)), (9.90, int(9.90 * 1e9))]
+    assert fresh_samples(now_ns, 10., .125, fresh)
+    assert fresh_samples(now_ns, 10., 0., [(None, None)])
+    # Receive time older than the window, or header stamp older than the window.
+    assert not fresh_samples(now_ns, 10., .125,
+                             [(9.80, int(9.95 * 1e9)), fresh[1]])
+    assert not fresh_samples(now_ns, 10., .125,
+                             [fresh[0], (9.95, int(9.80 * 1e9))])
+    # Reject missing samples and unreasonably future header stamps.
+    assert not fresh_samples(now_ns, 10., .125, [(None, None), fresh[1]])
+    assert not fresh_samples(now_ns, 10., .125,
+                             [(9.95, int(10.1 * 1e9)), fresh[1]])
+
+
+@pytest.mark.parametrize('stale_stream', ['odom', 'joint'])
+def test_stale_samples_zero_relay_and_reset_spin(stale_stream):
+    from types import SimpleNamespace as Obj
+    from chassis_drive import ChassisDrive, Twist
+    from rclpy.time import Time
+
+    values = dict(mode='spin', world_hold=False, input_timeout=.3, spin_rate=3.,
+                  spin_stop_delay=1., spin_when_moving_only=True, spin_move_threshold=.05,
+                  spin_slew_rate=1.5, max_total_wz=3., max_linear_speed=.5,
+                  linear_command_scale=.7)
+    messages = []
+    node = Obj(get_clock=lambda: Obj(now=lambda: Time(seconds=10.)),
+               get_parameter=lambda k: Obj(value=values[k]), cmd=Twist(),
+               cmd_t=Time(seconds=10.), pub=Obj(publish=messages.append),
+               spin_latch=True, wz_spin=3., tick_t=0., spin_t=0.,
+               bad_input_logged=False, freshness_timeout=.125, _mono=lambda: 10.,
+               odom_rx_t=9.95, odom_stamp_ns=int(9.95e9),
+               joint_rx_t=9.95, joint_stamp_ns=int(9.95e9),
+               joint_rel=0., compensate_gimbal_frame=True, yaw_now=0.)
+    if stale_stream == 'odom':
+        node.odom_rx_t, node.odom_stamp_ns = 9.80, int(9.80e9)
+    else:
+        node.joint_rx_t, node.joint_stamp_ns = 9.80, int(9.80e9)
+    node.cmd.linear.x = .2
+    ChassisDrive.tick(node)
+    assert messages == [Twist()]
+    assert not node.spin_latch and node.wz_spin == 0. and node.wz_out == 0.
+    assert node.cmd_t is None
+
+
+def test_fresh_streams_pass_relay_command():
+    from types import SimpleNamespace as Obj
+    from chassis_drive import ChassisDrive, Twist
+    from rclpy.time import Time
+
+    values = dict(mode='none', world_hold=False, input_timeout=.3,
+                  max_total_wz=1.5, max_linear_speed=.3, linear_command_scale=.7)
+    messages = []
+    node = Obj(get_clock=lambda: Obj(now=lambda: Time(seconds=10.)),
+               get_parameter=lambda k: Obj(value=values[k]), cmd=Twist(),
+               cmd_t=Time(seconds=10.), pub=Obj(publish=messages.append),
+               freshness_timeout=.125, _mono=lambda: 10.,
+               odom_rx_t=9.95, odom_stamp_ns=int(9.95e9),
+               joint_rx_t=9.95, joint_stamp_ns=int(9.95e9),
+               joint_rel=0., compensate_gimbal_frame=True, yaw_now=0.)
+    node.cmd.linear.x = .2
+    ChassisDrive.tick(node)
+    assert messages[0].linear.x == pytest.approx(.14)
+
+
 @pytest.mark.parametrize('age', [None, -.05, .31])
 def test_spin_cannot_outlive_a_valid_input(age):
     from types import SimpleNamespace as Obj

@@ -367,3 +367,6 @@ python3 -m pytest -q tools/navigation_diagnostics
 实车安全红线（未触发但保留）：若后续转入实车，必须在专用“拐角形”四周围挡场地
 （区外无人员、急停与遥控器值守）进行；上电使能、烧录或下发运动指令前须先报备
 动作参数与急停/归零条件；出现定位、方向、碰撞或通信异常立即归零停止。
+
+后续接力轮次（125 ms 新鲜度门限单变量、连续航点与低矮物诊断）见
+[`../freshness_waypoints/README.md`](../freshness_waypoints/README.md)。

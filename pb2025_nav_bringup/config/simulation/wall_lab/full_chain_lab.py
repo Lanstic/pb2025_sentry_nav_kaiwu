@@ -131,7 +131,18 @@ class FullChain(Node):
         self.opt = opt
         self.world = world
         self.path = path
-        self.goal = point_at_distance(path, opt.goal_distance)
+        raw_distances = getattr(opt, 'waypoint_distances', '')
+        distances = ([float(v) for v in raw_distances.split(',') if v.strip()]
+                     if raw_distances else [opt.goal_distance])
+        if not distances or any(not math.isfinite(d) or d < 0. for d in distances):
+            raise ValueError('waypoint distances must be finite and non-negative')
+        self.waypoints = [point_at_distance(path, d) for d in distances]
+        self.goal = self.waypoints[-1]
+        self.active_goal = self.waypoints[0]
+        self.goal_idx = 0
+        self.waypoint_results = []
+        self.leg_started_sim_time = None
+        self.first_goal_sent_at = None
         self.rng = np.random.default_rng(opt.seed)
         raw_patterns = list(patterns(opt.bag, limit=470, offset=10))
         # Adjacent bag messages cover complementary half-FOVs. Merge each
@@ -208,6 +219,10 @@ class FullChain(Node):
         self.scan_ages = []
         self.last_map_update = None
         self.debug_counts = dict(cloud=0, scan=0, map=0, global_grid=0)
+        self.warmup_scan_frames = 0
+        self.warmup_low_endpoints = [[] for _ in world.low_boxes]
+        self.cloud_width_sum = 0
+        self.cloud_width_max = 0
         self.last_odom_stamp_msg = None
         self.max_gap_ms = 0.
         self.sim_time = 0.
@@ -234,6 +249,8 @@ class FullChain(Node):
         self.debug_counts['cloud'] += 1
         self.debug_cloud_w = getattr(self, 'debug_cloud_w', msg.width)
         self.debug_cloud_w = msg.width
+        self.cloud_width_sum += int(msg.width)
+        self.cloud_width_max = max(self.cloud_width_max, int(msg.width))
 
     def on_debug_scan(self, msg):
         self.debug_counts['scan'] += 1
@@ -243,6 +260,14 @@ class FullChain(Node):
         idx = _np.flatnonzero(_np.isfinite(r))
         ang = msg.angle_min + idx * msg.angle_increment if len(idx) else _np.array([])
         ep = _np.c_[r[idx]*_np.cos(ang), r[idx]*_np.sin(ang)] if len(idx) else _np.zeros((0, 2))
+        if self.goal_sent_sim_time is None:
+            # Before the goal the chassis stays at the origin/yaw 0, so scan
+            # endpoints are directly comparable with world low-box coordinates.
+            self.warmup_scan_frames += 1
+            for i, (x0, y0, x1, y1, _h) in enumerate(self.world.low_boxes):
+                inside = ((ep[:, 0] >= x0 - .05) & (ep[:, 0] <= x1 + .05) &
+                          (ep[:, 1] >= y0 - .05) & (ep[:, 1] <= y1 + .05))
+                self.warmup_low_endpoints[i].append(int(inside.sum()))
         cells = set((int(_np.floor((x+10)/.05)), int(_np.floor((y+10)/.05))) for x, y in ep)
         self.debug_scan = dict(n=len(r), finite=len(finite),
                                rmin=float(finite.min()) if len(finite) else None,
@@ -499,17 +524,28 @@ class FullChain(Node):
         return self.trial_t > self.opt.max_trial_s
 
     def send_goal(self):
-        self.goal_sent_at = time.monotonic()
-        self.goal_sent_sim_time = self.sim_time
-        self.goal_sent_nominal_wall = time.monotonic()
+        now = time.monotonic()
+        self.goal_sent_at = now
+        if self.goal_sent_sim_time is None:
+            self.goal_sent_sim_time = self.sim_time
+            self.first_goal_sent_at = now
+        self.goal_sent_nominal_wall = now
+        self.leg_started_sim_time = self.sim_time
+        self.goal_future = None
+        self.goal_handle = None
+        self.result_future = None
+        self.status = None
+        self.result_at = None
+        self.result_trial_t = None
+        self.done_reason = None
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
         goal.pose.header.stamp = self.get_clock().now().to_msg()
-        goal.pose.pose.position.x = float(self.goal[0])
-        goal.pose.pose.position.y = float(self.goal[1])
+        goal.pose.pose.position.x = float(self.active_goal[0])
+        goal.pose.pose.position.y = float(self.active_goal[1])
         goal.pose.pose.orientation.w = 1.
         self.goal_future = self.action.send_goal_async(goal)
-        self.goal_sent_shape = (self.goal[0], self.goal[1])
+        self.goal_sent_shape = (self.active_goal[0], self.active_goal[1])
 
     def process_action(self):
         if self.goal_future is not None and self.goal_future.done() and self.goal_handle is None:
@@ -520,7 +556,21 @@ class FullChain(Node):
                 self.done_reason = 'rejected'
         if self.result_future is not None and self.result_future.done() and self.status is None:
             result = self.result_future.result()
-            self.status = result.status
+            status = result.status
+            err = float(math.hypot(self.state[1] - self.active_goal[0],
+                                   self.state[2] - self.active_goal[1]))
+            self.waypoint_results.append(dict(
+                index=self.goal_idx, status=int(status), error_m=err,
+                t=self.trial_t,
+                leg_s=(None if self.leg_started_sim_time is None
+                       else self.sim_time - self.leg_started_sim_time)))
+            if (status == GoalStatus.STATUS_SUCCEEDED
+                    and self.goal_idx + 1 < len(self.waypoints)):
+                self.goal_idx += 1
+                self.active_goal = self.waypoints[self.goal_idx]
+                self.send_goal()
+                return False
+            self.status = status
             self.result_at = time.monotonic()
             self.result_trial_t = self.trial_t
             self.done_reason = 'result'
@@ -624,7 +674,8 @@ def launch_nodes(opt, params_file, out):
         '-p', 'mode:=spin', '-p', f'spin_rate:={opt.spin_rate}',
         '-p', f'max_total_wz:={opt.max_total_wz}',
         '-p', 'max_linear_speed:=0.30', '-p', 'linear_command_scale:=0.70',
-        '-p', 'world_hold:=false'])
+        '-p', 'world_hold:=false',
+        '-p', f'freshness_timeout:={opt.freshness_timeout_ms/1000.}'])
     spawn('lidar_axis_controller', [
         sys.executable, str(ROOT / 'tools/lidar_axis_controller.py'), '--ros-args',
         '-r', '__node:=lidar_axis_controller',
@@ -806,6 +857,40 @@ def summarize(node, opt, world, path, goal, params_file):
     scan_age_max = float(max(node.scan_ages)) if node.scan_ages else None
     freshness_rejects = int(sum(a > 125. for a in node.odom_ages))
     loc_ok = bool(max_gap is not None and max_gap <= 125. and odom_age_max <= 125.)
+    stale_mask = odom_age > 125.
+    stale_zero_mask = stale_mask & (cmd_speed < 1e-6) & (np.abs(cmd_wz) < 1e-6)
+    stale_stats = dict(stale_odom_speed_max=None, stale_odom_cmd_speed_max=None,
+                       stale_odom_wz_actual_max=None, stale_odom_cmd_wz_max=None)
+    if stale_mask.any():
+        stale_stats = dict(
+            stale_odom_speed_max=float(speed[stale_mask].max()),
+            stale_odom_cmd_speed_max=float(cmd_speed[stale_mask].max()),
+            stale_odom_wz_actual_max=float(np.max(np.abs(wz[stale_mask]))),
+            stale_odom_cmd_wz_max=float(np.max(np.abs(cmd_wz[stale_mask]))))
+    fault = None
+    if opt.startup_stale_ms > 0:
+        fault = (0., opt.startup_stale_ms / 1000.)
+    elif opt.stall_ms > 0:
+        fault = (opt.stall_at, opt.stall_at + opt.stall_ms / 1000.)
+    fault_stats = dict(fault_window_speed_max=None,
+                       fault_window_cmd_speed_max=None,
+                       fault_window_wz_actual_max=None,
+                       fault_window_cmd_wz_max=None,
+                       fault_window_odom_age_max_ms=None,
+                       fault_window_displacement_m=None,
+                       fault_window_frames=0)
+    if fault is not None:
+        win = (t >= fault[0]) & (t < fault[1])
+        if win.any():
+            fault_stats = dict(
+                fault_window_speed_max=float(speed[win].max()),
+                fault_window_cmd_speed_max=float(cmd_speed[win].max()),
+                fault_window_wz_actual_max=float(np.max(np.abs(wz[win]))),
+                fault_window_cmd_wz_max=float(np.max(np.abs(cmd_wz[win]))),
+                fault_window_odom_age_max_ms=float(odom_age[win].max()),
+                fault_window_displacement_m=float(np.hypot(
+                    x[win][-1] - x[win][0], y[win][-1] - y[win][0])),
+                fault_window_frames=int(win.sum()))
     map_cm = query_costmap(node, 'global_costmap')
     local_cm = query_costmap(node, 'local_costmap')
     if False and map_cm is not None:
@@ -843,6 +928,12 @@ def summarize(node, opt, world, path, goal, params_file):
     cm_stats = costmap_stats(map_cm, world, path, world.low_boxes)
     cm_local = costmap_stats(local_cm, world, path, world.low_boxes)
     min_margin = float(min(node.map_margins)) if node.map_margins else None
+    wp_results = list(getattr(node, 'waypoint_results', []))
+    wp_total = len(getattr(node, 'waypoints', [])) or 1
+    first_goal_at = getattr(node, 'first_goal_sent_at', None) or node.goal_sent_at
+    warmup_low_max = [max(v) if v else 0 for v in node.warmup_low_endpoints]
+    warmup_low_mean = [float(np.mean(v)) if v else 0. for v in node.warmup_low_endpoints]
+    cloud_n = max(1, node.debug_counts['cloud'])
     metrics = dict(
         scene=opt.scene, filter=opt.filter, min_height=opt.min_height,
         spin_rate=opt.spin_rate, max_total_wz=opt.max_total_wz,
@@ -850,12 +941,24 @@ def summarize(node, opt, world, path, goal, params_file):
         wheel_scale=opt.wheel_scale, wheel_yaw_drift_per_m=opt.wheel_yaw_drift_per_m,
         wheel_feedback_yaw_scale=opt.wheel_feedback_yaw_scale,
         stall_ms=opt.stall_ms, stall_at=opt.stall_at, startup_stale_ms=opt.startup_stale_ms,
+        freshness_timeout_ms=opt.freshness_timeout_ms,
         seed=opt.seed,
         frames=len(trace), duration_s=float(t[-1]),
+        warmup_scan_frames=node.warmup_scan_frames,
+        warmup_low_endpoint_max=warmup_low_max,
+        warmup_low_endpoint_mean=warmup_low_mean,
+        cloud_points_mean=float(node.cloud_width_sum / cloud_n),
+        cloud_points_max=int(node.cloud_width_max),
         goal_grid_ready=getattr(node, 'goal_grid_ready', True),
         action_status=int(node.status) if node.status is not None else None,
         action_result_s=result_time, action_result_error_m=result_err,
         goal_error_final_m=final_err, settled=settled,
+        waypoints_total=wp_total,
+        waypoints_succeeded=int(sum(w.get('status') == GoalStatus.STATUS_SUCCEEDED
+                                   for w in wp_results)),
+        waypoint_statuses=[int(w['status']) for w in wp_results],
+        waypoint_errors_m=[float(w['error_m']) for w in wp_results],
+        waypoint_leg_s=[w.get('leg_s') for w in wp_results],
         speed_actual_max=float(speed.max()), speed_actual_mean=float(speed.mean()),
         cmd_vel_max=float(cmd_speed.max()), cmd_wz_max=float(np.max(np.abs(cmd_wz))),
         wz_actual_max=float(np.max(np.abs(wz))), wz_actual_mean=float(np.mean(wz)),
@@ -866,12 +969,16 @@ def summarize(node, opt, world, path, goal, params_file):
         gimbal_axis_error_max_deg=float(np.max(tangent_err)) if tangent_err else None,
         gimbal_axis_error95_steady_deg=float(np.percentile(tangent_err_steady, 95)) if tangent_err_steady else None,
         odom_max_gap_ms=max_gap, odom_age_max_ms=odom_age_max,
-        startup_first_odom_ms=(None if node.first_odom_after_goal is None or node.goal_sent_at is None
-                               else (node.first_odom_after_goal-node.goal_sent_at)*1000),
+        startup_first_odom_ms=(None if node.first_odom_after_goal is None or first_goal_at is None
+                               else (node.first_odom_after_goal-first_goal_at)*1000),
         scan_age_max_ms=scan_age_max, freshness_reject_frames=freshness_rejects,
+        stale_odom_frames=int(stale_mask.sum()),
+        stale_odom_zero_cmd_frames=int(stale_zero_mask.sum()),
+        **stale_stats,
+        **fault_stats,
         localization_pass=bool(loc_ok and node.first_odom_after_goal is not None and
-                               node.goal_sent_at is not None and
-                               (node.first_odom_after_goal-node.goal_sent_at)*1000 <= 125.),
+                               first_goal_at is not None and
+                               (node.first_odom_after_goal-first_goal_at)*1000 <= 125.),
         map_min_margin_m=min_margin, map_bounds_warnings=node.map_warning_frames,
         **map_stats, **{f'global_{k}': v for k, v in cm_stats.items()},
         **{f'local_{k}': v for k, v in cm_local.items()},
@@ -881,6 +988,7 @@ def summarize(node, opt, world, path, goal, params_file):
     )
     metrics['pass'] = bool(
         metrics['action_status'] == GoalStatus.STATUS_SUCCEEDED and
+        metrics['waypoints_succeeded'] == metrics['waypoints_total'] and
         metrics['goal_error_final_m'] <= .15 and metrics['settled'] and
         metrics['min_clearance_m'] >= .05 and metrics['speed_actual_max'] <= .42 and
         metrics['localization_pass'] is True)
@@ -956,7 +1064,8 @@ def run(opt):
                         xs = info.origin.position.x + (np.arange(info.width) + .5) * info.resolution
                         ys = info.origin.position.y + (np.arange(info.height) + .5) * info.resolution
                         gx_grid, gy_grid = np.meshgrid(xs, ys)
-                        for wx, wy in ((0., 0.), tuple(node.goal)):
+                        for wx, wy in ([(0., 0.)]
+                                       + [tuple(p) for p in node.waypoints]):
                             gx = int(math.floor((wx-info.origin.position.x)/info.resolution))
                             gy = int(math.floor((wy-info.origin.position.y)/info.resolution))
                             if not (0 <= gx < info.width and 0 <= gy < info.height and arr[gy, gx] == 0):
@@ -1054,6 +1163,8 @@ if __name__ == '__main__':
     ap.add_argument('--gimbal-max-rate', type=float, default=3.)
     ap.add_argument('--gimbal-gain', type=float, default=8.)
     ap.add_argument('--goal-distance', type=float, default=2.4)
+    ap.add_argument('--waypoint-distances', default='',
+                    help='optional comma-separated path distances for sequential goals')
     ap.add_argument('--max-trial-s', type=float, default=16.)
     ap.add_argument('--goal-timeout-s', type=float, default=14.)
     ap.add_argument('--plant-translation-gain', type=float, default=1.37)
@@ -1065,6 +1176,7 @@ if __name__ == '__main__':
     ap.add_argument('--stall-at', type=float, default=2.5)
     ap.add_argument('--stall-scan', action='store_true')
     ap.add_argument('--startup-stale-ms', type=float, default=0.)
+    ap.add_argument('--freshness-timeout-ms', type=float, default=0.)
     ap.add_argument('--scan-stride', type=int, default=8)
     ap.add_argument('--scan-noise-scale', type=float, default=0.25)
     ap.add_argument('--slam-min-travel', type=float, default=0.1)

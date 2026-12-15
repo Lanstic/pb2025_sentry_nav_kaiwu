@@ -26,8 +26,27 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import Path
+from nav_msgs.msg import Odometry, Path
 import tf2_ros
+
+
+def fresh_samples(now_ns, now_mono, timeout, samples):
+    """Fail closed when any required stream is missing or older than timeout.
+
+    samples are (monotonic receive time, source header stamp nanoseconds).
+    Both receive age and source-stamp age must be within [0, timeout]; a small
+    future clock allowance matches the health monitor's -10 ms tolerance.
+    """
+    if timeout <= 0:
+        return True
+    for received, stamp in samples:
+        if received is None or stamp is None:
+            return False
+        rx_age = now_mono - received
+        stamp_age = (now_ns - stamp) * 1e-9
+        if not (0. <= rx_age <= timeout and -0.01 <= stamp_age <= timeout):
+            return False
+    return True
 
 
 def limit_xy(x, y, max_speed, scale):
@@ -71,6 +90,14 @@ class ChassisDrive(Node):
         self.declare_parameter('max_linear_speed', 0.70)
         self.declare_parameter('linear_command_scale', 1.0)
         self.declare_parameter('input_timeout', 0.3)
+        # 可选数据新鲜度硬门限（秒）：同时校验 /odometry 与关节遥测的接收年龄
+        # 和消息头年龄，超龄立即零输出并清除自转锁存。默认 0 关闭以保持既有
+        # 实车停车行为；仿真候选值为 0.125，实车启用前需核对时钟与抖动。
+        self.declare_parameter('freshness_timeout', 0.0)
+        self.declare_parameter('odom_topic', '/odometry')
+        self.freshness_timeout = max(
+            0.0, float(self.get_parameter('freshness_timeout').value))
+        self._mono = time.monotonic
         # fake_vel_transform 已经按关节角补偿了自转；继电器再做一次会双重补偿，
         # 实测 C 模式下会导致轨迹画圈（绕行比 6.97 -> 1.10）
         self.declare_parameter('world_hold', False)
@@ -94,6 +121,10 @@ class ChassisDrive(Node):
 
         self.cmd = Twist()
         self.joint_rel = None
+        self.joint_rx_t = None
+        self.joint_stamp_ns = None
+        self.odom_rx_t = None
+        self.odom_stamp_ns = None
         self.cmd_t = None
         self.cmd_world = None      # 世界系线速度（底盘旋转时保持不变）
         self.yaw_now = None
@@ -116,6 +147,8 @@ class ChassisDrive(Node):
 
         q = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(
+            Odometry, self.get_parameter('odom_topic').value, self.on_odom, q)
+        self.create_subscription(
             Twist, self.get_parameter('input_cmd_topic').value, self.on_cmd, q)
         self.create_subscription(
             Path, self.get_parameter('path_topic').value, self.on_path, 10)
@@ -135,13 +168,33 @@ class ChassisDrive(Node):
             self.cmd_world = (msg.linear.x * c - msg.linear.y * s_,
                               msg.linear.x * s_ + msg.linear.y * c)
 
-    def on_joint(self, msg):
-        if not bool(self.get_parameter('use_joint_yaw').value):
+    def on_odom(self, msg):
+        p = msg.pose.pose.position
+        if not (math.isfinite(p.x) and math.isfinite(p.y)):
+            self.odom_rx_t = None
+            self.odom_stamp_ns = None
             return
+        stamp = msg.header.stamp
+        self.odom_stamp_ns = int(stamp.sec) * 1000000000 + int(stamp.nanosec)
+        self.odom_rx_t = self._mono()
+
+    def on_joint(self, msg):
         names = list(msg.name)
-        if 'gimbal_yaw_joint' in names and 'gimbal_yaw_odom_joint' in names:
+        if ('gimbal_yaw_joint' in names and 'gimbal_yaw_odom_joint' in names):
             ins = msg.position[names.index('gimbal_yaw_joint')]
             rel = msg.position[names.index('gimbal_yaw_odom_joint')]
+            if math.isfinite(ins) and math.isfinite(rel):
+                stamp = msg.header.stamp
+                self.joint_stamp_ns = int(stamp.sec) * 1000000000 + int(stamp.nanosec)
+                self.joint_rx_t = self._mono()
+            else:
+                self.joint_rx_t = self.joint_stamp_ns = None
+        else:
+            self.joint_rx_t = self.joint_stamp_ns = None
+        if not bool(self.get_parameter('use_joint_yaw').value):
+            return
+        if ('gimbal_yaw_joint' in names and 'gimbal_yaw_odom_joint' in names
+                and math.isfinite(ins) and math.isfinite(rel)):
             self.yaw_now = wrap(ins - rel)
             self.joint_rel = float(rel)
             self.yaw_from_joint = True
@@ -221,6 +274,23 @@ class ChassisDrive(Node):
             self.cmd_t = None
             self.pub.publish(out)
             return
+        fresh_timeout = float(getattr(self, 'freshness_timeout', 0.0))
+        if fresh_timeout > 0:
+            mono = self._mono() if hasattr(self, '_mono') else time.monotonic()
+            now_ns = self.get_clock().now().nanoseconds
+            samples = ((getattr(self, 'odom_rx_t', None),
+                        getattr(self, 'odom_stamp_ns', None)),
+                       (getattr(self, 'joint_rx_t', None),
+                        getattr(self, 'joint_stamp_ns', None)))
+            if not fresh_samples(now_ns, mono, fresh_timeout, samples):
+                # Fail closed: stale odometry/joint data also clears the spin
+                # latch immediately instead of coasting on an old command.
+                self.spin_latch = False
+                self.tick_t = self.spin_t = None
+                self.wz_out = self.wz_spin = 0.
+                self.cmd_t = None
+                self.pub.publish(out)
+                return
         wz_in = float(self.cmd.angular.z)
         # 只对已转换到世界系的缓存指令执行逆旋转。
         # 上游输入已在底盘系，关闭保持或缺少配对航向时直接使用原向量。

@@ -65,6 +65,31 @@ def configs():
         a += extra
         rows.append(dict(name=name, group='fault_wheel', scene='low_chain',
                          args=a, trial=20, timeout=19))
+    # Round-2 single-variable gate: only chassis_drive freshness_timeout changes.
+    for name, extra, gate in (
+            ('fresh_base_gate0', [], 0),
+            ('fresh_base_gate125', [], 125),
+            ('fresh_startup300_gate0', ['--startup-stale-ms', '300'], 0),
+            ('fresh_startup300_gate125', ['--startup-stale-ms', '300'], 125),
+            ('fresh_stall300_gate0',
+             ['--stall-ms', '300', '--stall-at', '2.5', '--stall-scan'], 0),
+            ('fresh_stall300_gate125',
+             ['--stall-ms', '300', '--stall-at', '2.5', '--stall-scan'], 125)):
+        a = common(2.8) + extra + ['--freshness-timeout-ms', str(gate)]
+        rows.append(dict(name=name, group='freshness', scene='low_chain',
+                         args=a, trial=22, timeout=21))
+    # Continuous waypoint coverage under the same production chain.
+    a = common(2.8) + ['--freshness-timeout-ms', '125']
+    rows.append(dict(name='wp_single_low', group='waypoints', scene='low_chain',
+                     args=a, trial=24, timeout=22))
+    a = common(2.8) + ['--freshness-timeout-ms', '125',
+                       '--waypoint-distances', '0.9,1.8,2.8']
+    rows.append(dict(name='wp_multi_low', group='waypoints', scene='low_chain',
+                     args=a, trial=28, timeout=26))
+    a = common(2.65) + ['--freshness-timeout-ms', '125',
+                        '--waypoint-distances', '0.8,1.6,2.65']
+    rows.append(dict(name='wp_multi_outer', group='waypoints', scene='chain_outer',
+                     args=a, trial=32, timeout=30))
     return rows
 
 
