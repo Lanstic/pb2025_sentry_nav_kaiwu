@@ -84,7 +84,8 @@ def replace_value(obj):
 
 
 def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_heading=0.1,
-                 scan_angle_increment=None):
+                 scan_angle_increment=None, nav_profile='current', linear_limit=0.30,
+                 smoother_accel=4.5, terrain_layer=False):
     bringup = ROOT / 'pb2025_nav_bringup'
     directory = bringup / 'config/reality'
     params = yaml.safe_load((directory / 'nav2_params.yaml').read_text().replace(
@@ -94,14 +95,22 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
     params = replace_value(params)
     for name in ('global_costmap', 'local_costmap'):
         cm = params[name][name]['ros__parameters']
-        cm['plugins'] = ['static_layer', 'inflation_layer']
-        cm.pop('intensity_voxel_layer', None)
+        if terrain_layer:
+            # Keep the b9a4718 IntensityVoxelLayer + terrain_map/terrain_map_ext
+            # observation sources; only make sure the stock static layer runs.
+            plugins = list(cm.get('plugins', []))
+            if 'intensity_voxel_layer' not in plugins:
+                plugins.insert(1, 'intensity_voxel_layer')
+            cm['plugins'] = plugins
+        else:
+            cm['plugins'] = ['static_layer', 'inflation_layer']
+            cm.pop('intensity_voxel_layer', None)
         cm['static_layer']['plugin'] = 'nav2_costmap_2d::StaticLayer'
         cm['static_layer']['map_subscribe_transient_local'] = True
         cm['static_layer']['map_topic'] = '/global_grid_input' if name == 'global_costmap' else '/map'
     params['planner_server']['ros__parameters']['GridBased']['allow_unknown'] = False
-    # pb_nav2_plugins is an empty submodule in this workspace; the stock
-    # BackUp behavior keeps the BT recovery server loadable in simulation.
+    # The stock BackUp behavior keeps the BT recovery server loadable in
+    # simulation even when the optional custom behavior plugin is unavailable.
     params['behavior_server']['ros__parameters']['backup']['plugin'] = 'nav2_behaviors/BackUp'
     params['global_costmap']['global_costmap']['ros__parameters'].update(
         width=5, height=5, origin_x=-2.5, origin_y=-2.5)
@@ -115,8 +124,46 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
         scan_topic='obstacle_scan', base_frame='base_footprint',
         odom_frame='odom', map_frame='map', mode='mapping',
         minimum_travel_distance=min_travel, minimum_travel_heading=min_heading)
-    params['fake_vel_transform']['ros__parameters'].update(
-        spin_while_moving=True, init_spin_speed=0.0, always_spin=False)
+    if nav_profile == 'b9':
+        # b9a4718 navigation profile: restore the smoother in the final
+        # velocity chain, the 600x30 MPPI budget, the legacy base frame and
+        # the b9 costmap/inflation settings.  Linear speed is limited to the
+        # requested 0.4 m/s-class envelope rather than the old 0.8/1.0 limits.
+        fp = params['controller_server']['ros__parameters']['FollowPath']
+        fp.update(
+            time_steps=30, batch_size=600,
+            vx_max=float(linear_limit), vx_min=-float(linear_limit),
+            vy_max=float(linear_limit), vy_min=-float(linear_limit),
+            vx_std=0.4, vy_std=0.4, wz_max=0.0)
+        params['controller_server']['ros__parameters'].setdefault(
+            'general_goal_checker', {}).update(
+            plugin='nav2_controller::SimpleGoalChecker', stateful=True,
+            xy_goal_tolerance=0.15, yaw_goal_tolerance=6.28)
+        vs = params['velocity_smoother']['ros__parameters']
+        vs.update(
+            max_velocity=[float(linear_limit), float(linear_limit), 0.0],
+            min_velocity=[-float(linear_limit), -float(linear_limit), 0.0],
+            max_accel=[float(smoother_accel), float(smoother_accel), 5.0],
+            max_decel=[-float(smoother_accel), -float(smoother_accel), -5.0])
+        # b9a4718 used gimbal_yaw_fake as the navigation base frame; the
+        # chassis is decoupled from the gimbal by fake_vel_transform.
+        for node_name in ('bt_navigator', 'behavior_server'):
+            params[node_name]['ros__parameters']['robot_base_frame'] = 'gimbal_yaw_fake'
+        for name in ('global_costmap', 'local_costmap'):
+            cm = params[name][name]['ros__parameters']
+            cm['robot_base_frame'] = 'gimbal_yaw_fake'
+            cm['inflation_layer'].update(cost_scaling_factor=4.0, inflation_radius=0.70)
+        params['fake_vel_transform']['ros__parameters'].update(
+            input_cmd_vel_topic='cmd_vel_nav2_result',
+            output_cmd_vel_topic='/cmd_vel_raw',
+            spin_while_moving=True, init_spin_speed=0.0, always_spin=False,
+            chassis_frame='base_footprint',
+            chassis_joint_topic='serial/gimbal_joint_state',
+            chassis_yaw_joint='gimbal_yaw_odom_joint',
+            chassis_motion_topic='serial/robot_motion')
+    else:
+        params['fake_vel_transform']['ros__parameters'].update(
+            spin_while_moving=True, init_spin_speed=0.0, always_spin=False)
     params.setdefault('controller_server', {}).setdefault('ros__parameters', {})
     if project_z_min is not None:
         params['pointcloud_to_laserscan']['ros__parameters']['min_height'] = project_z_min
@@ -178,6 +225,7 @@ class FullChain(Node):
         self.static_broadcaster = StaticTransformBroadcaster(self)
         self.pub_scan = self.create_publisher(PointCloud2, '/registered_scan', 10)
         self.pub_odom = self.create_publisher(Odometry, '/odometry', 10)
+        self.pub_lidar_odom = self.create_publisher(Odometry, '/lidar_odometry', 10)
         self.pub_joint = self.create_publisher(JointState, '/serial/gimbal_joint_state', 50)
         self.pub_motion = self.create_publisher(Twist, '/serial/robot_motion', 10)
         self.pub_cmd_gimbal = self.create_publisher(JointState, '/cmd_gimbal_joint', 10)
@@ -442,6 +490,14 @@ class FullChain(Node):
         od.twist.twist.linear.y = vy
         od.twist.twist.angular.z = float(s[6])
         self.pub_odom.publish(od)
+        # terrain_analysis subscribes lidar_odometry; the archived simulation
+        # uses the same odometry pose for the vehicle origin.
+        od_lidar = Odometry()
+        od_lidar.header = od.header
+        od_lidar.child_frame_id = 'front_mid360'
+        od_lidar.pose = od.pose
+        od_lidar.twist = od.twist
+        self.pub_lidar_odom.publish(od_lidar)
         self.odom_stamps.append((time.monotonic(), stamp.sec + stamp.nanosec*1e-9))
         self.odom_ages.append(0.)
         tf = TransformStamped()
@@ -651,6 +707,13 @@ def launch_nodes(opt, params_file, out):
         '-p', f'robot_radius:={opt.self_filter_radius}',
         '-p', f'filter_ground:={"true" if opt.self_filter_ground else "false"}',
         '-p', 'z_min:=0.0', '-p', 'z_max:=1.0', '-p', 'map_frame:=odom'])
+    if getattr(opt, 'terrain_layer', False):
+        spawn('terrain_analysis', [
+            ros_exe('terrain_analysis', 'terrainAnalysis'),
+            '--ros-args', '--params-file', str(params_file)])
+        spawn('terrain_analysis_ext', [
+            ros_exe('terrain_analysis_ext', 'terrainAnalysisExt'),
+            '--ros-args', '--params-file', str(params_file)])
     spawn('pointcloud_to_laserscan', [
         '/opt/ros/humble/lib/pointcloud_to_laserscan/pointcloud_to_laserscan_node',
         '--ros-args', '-r', '__node:=pointcloud_to_laserscan',
@@ -677,7 +740,7 @@ def launch_nodes(opt, params_file, out):
         '-r', '__node:=chassis_drive',
         '-p', 'mode:=spin', '-p', f'spin_rate:={opt.spin_rate}',
         '-p', f'max_total_wz:={opt.max_total_wz}',
-        '-p', 'max_linear_speed:=0.30', '-p', 'linear_command_scale:=0.70',
+        '-p', f'max_linear_speed:={opt.linear_limit}', '-p', 'linear_command_scale:=0.70',
         '-p', 'world_hold:=false',
         '-p', f'freshness_timeout:={opt.freshness_timeout_ms/1000.}'])
     spawn('lidar_axis_controller', [
@@ -1033,8 +1096,11 @@ def run(opt):
     world = World(opt.scene, world_file)
     opt.out_scene = str(world_file)
     path = world.path
-    params_file = build_params(out, opt.min_height, None, opt.slam_min_travel,
-                               opt.slam_min_heading, opt.scan_angle_increment)
+    params_file = build_params(
+        out, opt.min_height, None, opt.slam_min_travel, opt.slam_min_heading,
+        opt.scan_angle_increment, nav_profile=opt.nav_profile,
+        linear_limit=opt.linear_limit, smoother_accel=opt.smoother_accel,
+        terrain_layer=opt.terrain_layer)
     (out / 'scene.json').write_text(json.dumps(
         dict(path=path.tolist(), walls=world.boxes, low_boxes=world.low_boxes)))
     procs = []
@@ -1186,6 +1252,14 @@ if __name__ == '__main__':
     ap.add_argument('--scene', default='low_chain',
                     choices=('low_chain', 'obstacle', 'outer', 'inner', 'parallel',
                              'chain_obstacle', 'chain_outer'))
+    ap.add_argument('--nav-profile', default='current', choices=('current', 'b9'),
+                    help='current production config or b9a4718-style navigation profile')
+    ap.add_argument('--linear-limit', type=float, default=None,
+                    help='planar speed limit in m/s (b9 default 0.40, current 0.30)')
+    ap.add_argument('--smoother-accel', type=float, default=4.5,
+                    help='b9 profile velocity_smoother accel/decel limit')
+    ap.add_argument('--terrain-layer', choices=('on', 'off'), default=None,
+                    help='b9 profile IntensityVoxelLayer + terrain nodes (default on for b9)')
     ap.add_argument('--filter', default='full', choices=('raw', 'cylinder', 'ground', 'full'))
     ap.add_argument('--min-height', type=float, default=-.35)
     ap.add_argument('--spin-rate', type=float, default=3.)
@@ -1221,6 +1295,12 @@ if __name__ == '__main__':
     ap.add_argument('--self-filter-radius', type=float)
     ap.add_argument('--self-filter-ground', type=int)
     args = ap.parse_args()
+    if args.linear_limit is None:
+        args.linear_limit = 0.40 if args.nav_profile == 'b9' else 0.30
+    if args.terrain_layer is None:
+        args.terrain_layer = (args.nav_profile == 'b9')
+    else:
+        args.terrain_layer = (args.terrain_layer == 'on')
     if args.filter == 'raw':
         args.self_filter_radius, args.self_filter_ground = 0., 0
     elif args.filter == 'cylinder':
