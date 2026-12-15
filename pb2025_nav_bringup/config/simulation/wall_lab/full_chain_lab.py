@@ -83,7 +83,8 @@ def replace_value(obj):
     return obj
 
 
-def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_heading=0.1):
+def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_heading=0.1,
+                 scan_angle_increment=None):
     bringup = ROOT / 'pb2025_nav_bringup'
     directory = bringup / 'config/reality'
     params = yaml.safe_load((directory / 'nav2_params.yaml').read_text().replace(
@@ -107,6 +108,9 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
     params['pointcloud_to_laserscan']['ros__parameters'].update(
         target_frame='base_footprint', min_height=min_height, max_height=1.5,
         min_intensity=0.0, max_intensity=255.0)
+    if scan_angle_increment is not None:
+        params['pointcloud_to_laserscan']['ros__parameters']['angle_increment'] = float(
+            scan_angle_increment)
     params['slam_toolbox']['ros__parameters'].update(
         scan_topic='obstacle_scan', base_frame='base_footprint',
         odom_frame='odom', map_frame='map', mode='mapping',
@@ -679,7 +683,9 @@ def launch_nodes(opt, params_file, out):
     spawn('lidar_axis_controller', [
         sys.executable, str(ROOT / 'tools/lidar_axis_controller.py'), '--ros-args',
         '-r', '__node:=lidar_axis_controller',
-        '-p', 'enabled:=true', '-p', 'target_mode:=tangent', '-p', 'max_rate:=8.0'])
+        '-p', 'enabled:=true', '-p', 'target_mode:=tangent', '-p', 'max_rate:=8.0',
+        '-p', f'kd:={opt.axis_kd}',
+        '-p', f'damping_source:={opt.axis_damping_source}'])
     remap = ('-r', 'cmd_vel:=cmd_vel_controller')
     spawn('planner_server', [
         ros_exe('nav2_planner', 'planner_server'), '--ros-args',
@@ -820,6 +826,8 @@ def summarize(node, opt, world, path, goal, params_file):
         result_err = float(goal_err[idx])
     # axis error against plan or world path tangent
     tangent_err = []
+    tangent_track = []
+    tangent_track_signed = []
     if node.plan is not None and node.plan.poses:
         plan = np.array([[pp.pose.position.x, pp.pose.position.y] for pp in node.plan.poses])
         ref_path = plan
@@ -843,6 +851,9 @@ def summarize(node, opt, world, path, goal, params_file):
         tangent_err.append(abs(ang))
         if row['t'] >= 2.0:
             tangent_err_steady.append(abs(ang))
+        if row['t'] >= 2.0 and row['speed_actual'] >= .20:
+            tangent_track.append(abs(ang))
+            tangent_track_signed.append(ang)
     seglen = np.hypot(np.diff(x), np.diff(y))
     traj_len = float(seglen.sum())
     straight = float(np.linalg.norm(np.array([x[-1], y[-1]]) - np.array([x[0], y[0]])))
@@ -942,7 +953,8 @@ def summarize(node, opt, world, path, goal, params_file):
         wheel_feedback_yaw_scale=opt.wheel_feedback_yaw_scale,
         stall_ms=opt.stall_ms, stall_at=opt.stall_at, startup_stale_ms=opt.startup_stale_ms,
         freshness_timeout_ms=opt.freshness_timeout_ms,
-        seed=opt.seed,
+        axis_kd=opt.axis_kd, axis_damping_source=opt.axis_damping_source,
+        scan_angle_increment=opt.scan_angle_increment, seed=opt.seed,
         frames=len(trace), duration_s=float(t[-1]),
         warmup_scan_frames=node.warmup_scan_frames,
         warmup_low_endpoint_max=warmup_low_max,
@@ -968,6 +980,8 @@ def summarize(node, opt, world, path, goal, params_file):
         gimbal_axis_error95_deg=float(np.percentile(tangent_err, 95)) if tangent_err else None,
         gimbal_axis_error_max_deg=float(np.max(tangent_err)) if tangent_err else None,
         gimbal_axis_error95_steady_deg=float(np.percentile(tangent_err_steady, 95)) if tangent_err_steady else None,
+        gimbal_axis_error95_track_deg=float(np.percentile(tangent_track, 95)) if tangent_track else None,
+        gimbal_axis_error_mean_track_deg=float(np.mean(tangent_track_signed)) if tangent_track_signed else None,
         odom_max_gap_ms=max_gap, odom_age_max_ms=odom_age_max,
         startup_first_odom_ms=(None if node.first_odom_after_goal is None or first_goal_at is None
                                else (node.first_odom_after_goal-first_goal_at)*1000),
@@ -1004,7 +1018,8 @@ def run(opt):
     world = World(opt.scene, world_file)
     opt.out_scene = str(world_file)
     path = world.path
-    params_file = build_params(out, opt.min_height, None, opt.slam_min_travel, opt.slam_min_heading)
+    params_file = build_params(out, opt.min_height, None, opt.slam_min_travel,
+                               opt.slam_min_heading, opt.scan_angle_increment)
     (out / 'scene.json').write_text(json.dumps(
         dict(path=path.tolist(), walls=world.boxes, low_boxes=world.low_boxes)))
     procs = []
@@ -1177,6 +1192,9 @@ if __name__ == '__main__':
     ap.add_argument('--stall-scan', action='store_true')
     ap.add_argument('--startup-stale-ms', type=float, default=0.)
     ap.add_argument('--freshness-timeout-ms', type=float, default=0.)
+    ap.add_argument('--axis-kd', type=float, default=.35)
+    ap.add_argument('--axis-damping-source', default='joint', choices=('joint', 'axis'))
+    ap.add_argument('--scan-angle-increment', type=float, default=None)
     ap.add_argument('--scan-stride', type=int, default=8)
     ap.add_argument('--scan-noise-scale', type=float, default=0.25)
     ap.add_argument('--slam-min-travel', type=float, default=0.1)

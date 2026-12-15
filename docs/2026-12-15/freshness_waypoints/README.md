@@ -206,3 +206,6 @@ WALL_BUILD=/tmp/spin3-build python3 -m pytest -q test_wall.py test_spin_nav.py t
 cd /home/whiper/ros_ws/.worktrees/fullchain
 python3 -m pytest -q tools/navigation_diagnostics
 ```
+
+下一轮云台轴线阻尼 `kd` 与扫描角分辨率对照见
+[`../axis_kd_scan/README.md`](../axis_kd_scan/README.md)。

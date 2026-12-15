@@ -90,6 +90,45 @@ def configs():
                         '--waypoint-distances', '0.8,1.6,2.65']
     rows.append(dict(name='wp_multi_outer', group='waypoints', scene='chain_outer',
                      args=a, trial=32, timeout=30))
+    # Gimbal axis damping sweep under 3 rad/s spin on the right-turn scene.
+    for kd in (0.35, 0.15, 0.1, 0.05, 0.0):
+        a = common(2.65) + ['--freshness-timeout-ms', '125',
+                            '--axis-kd', str(kd)]
+        rows.append(dict(name=f'axis_kd_{str(kd).replace(".", "")}',
+                         group='axis', scene='chain_outer', args=a,
+                         trial=24, timeout=22))
+    for kd in (0.35, 0.1, 0.05, 0.0):
+        a = common(2.8) + ['--freshness-timeout-ms', '125',
+                           '--axis-kd', str(kd)]
+        rows.append(dict(name=f'axis_low_kd_{str(kd).replace(".", "")}',
+                         group='axis', scene='low_chain', args=a,
+                         trial=24, timeout=22))
+    a = common(2.8) + ['--freshness-timeout-ms', '125', '--axis-kd', '0.15']
+    rows.append(dict(name='axis_low_kd_015', group='axis', scene='low_chain',
+                     args=a, trial=24, timeout=22))
+    a = common(2.65) + ['--freshness-timeout-ms', '125', '--axis-kd', '0.15',
+                        '--waypoint-distances', '0.8,1.6,2.65']
+    rows.append(dict(name='wp_multi_outer_axis015', group='axis', scene='chain_outer',
+                     args=a, trial=32, timeout=30))
+    for scene, dist, label in (('chain_outer', 2.65, 'axis_damp_axis'),
+                               ('low_chain', 2.8, 'axis_low_damp_axis')):
+        a = common(dist) + ['--freshness-timeout-ms', '125',
+                            '--axis-kd', '0.35',
+                            '--axis-damping-source', 'axis']
+        rows.append(dict(name=label, group='axis', scene=scene, args=a,
+                         trial=24, timeout=22))
+    for kd in (0.35, 0.0):
+        a = common(2.8) + ['--freshness-timeout-ms', '125', '--axis-kd', str(kd),
+                           '--waypoint-distances', '0.9,1.8,2.8']
+        rows.append(dict(name=f'wp_multi_low_axis{str(kd).replace(".", "")}',
+                         group='axis', scene='low_chain', args=a,
+                         trial=28, timeout=26))
+    # Projection angular resolution single-variable check for low obstacles.
+    for name, inc in (('scanres_720', 0.00872665), ('scanres_1440', 0.004363325)):
+        a = common(2.8) + ['--freshness-timeout-ms', '125',
+                           '--scan-angle-increment', str(inc)]
+        rows.append(dict(name=name, group='scan_res', scene='low_chain', args=a,
+                         trial=24, timeout=22))
     return rows
 
 
