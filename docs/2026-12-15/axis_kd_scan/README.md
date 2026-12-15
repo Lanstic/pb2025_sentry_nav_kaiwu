@@ -164,3 +164,6 @@ WALL_BUILD=/tmp/spin3-build python3 -m pytest -q test_wall.py test_spin_nav.py t
 cd /home/whiper/ros_ws/.worktrees/fullchain
 python3 -m pytest -q tools/navigation_diagnostics
 ```
+
+后续云台相对速度上限扫描与自瞄响应代理评估见
+[`../gimbal_limit/README.md`](../gimbal_limit/README.md)。

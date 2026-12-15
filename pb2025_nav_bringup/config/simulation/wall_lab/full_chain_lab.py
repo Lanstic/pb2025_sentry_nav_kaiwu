@@ -683,7 +683,8 @@ def launch_nodes(opt, params_file, out):
     spawn('lidar_axis_controller', [
         sys.executable, str(ROOT / 'tools/lidar_axis_controller.py'), '--ros-args',
         '-r', '__node:=lidar_axis_controller',
-        '-p', 'enabled:=true', '-p', 'target_mode:=tangent', '-p', 'max_rate:=8.0',
+        '-p', 'enabled:=true', '-p', 'target_mode:=tangent',
+        '-p', f'max_rate:={opt.axis_max_rate}',
         '-p', f'kd:={opt.axis_kd}',
         '-p', f'damping_source:={opt.axis_damping_source}'])
     remap = ('-r', 'cmd_vel:=cmd_vel_controller')
@@ -945,10 +946,22 @@ def summarize(node, opt, world, path, goal, params_file):
     warmup_low_max = [max(v) if v else 0 for v in node.warmup_low_endpoints]
     warmup_low_mean = [float(np.mean(v)) if v else 0. for v in node.warmup_low_endpoints]
     cloud_n = max(1, node.debug_counts['cloud'])
+    dts = np.diff(t)
+    q_unwrapped = np.unwrap(np.asarray([r['q'] for r in trace], float))
+    lidar_unwrapped = np.unwrap(np.asarray([r['lidar_yaw'] for r in trace], float))
+    valid_dt = dts > 1e-9
+    if valid_dt.any():
+        dq = np.diff(q_unwrapped)[valid_dt] / dts[valid_dt]
+        dl = np.diff(lidar_unwrapped)[valid_dt] / dts[valid_dt]
+        joint_rate_min, joint_rate_max = float(dq.min()), float(dq.max())
+        axis_rate_min, axis_rate_max = float(dl.min()), float(dl.max())
+    else:
+        joint_rate_min = joint_rate_max = axis_rate_min = axis_rate_max = None
     metrics = dict(
         scene=opt.scene, filter=opt.filter, min_height=opt.min_height,
         spin_rate=opt.spin_rate, max_total_wz=opt.max_total_wz,
-        gimbal_max_rate=opt.gimbal_max_rate, plant_translation_gain=opt.plant_translation_gain,
+        gimbal_max_rate=opt.gimbal_max_rate, axis_max_rate=opt.axis_max_rate,
+        plant_translation_gain=opt.plant_translation_gain,
         wheel_scale=opt.wheel_scale, wheel_yaw_drift_per_m=opt.wheel_yaw_drift_per_m,
         wheel_feedback_yaw_scale=opt.wheel_feedback_yaw_scale,
         stall_ms=opt.stall_ms, stall_at=opt.stall_at, startup_stale_ms=opt.startup_stale_ms,
@@ -982,6 +995,8 @@ def summarize(node, opt, world, path, goal, params_file):
         gimbal_axis_error95_steady_deg=float(np.percentile(tangent_err_steady, 95)) if tangent_err_steady else None,
         gimbal_axis_error95_track_deg=float(np.percentile(tangent_track, 95)) if tangent_track else None,
         gimbal_axis_error_mean_track_deg=float(np.mean(tangent_track_signed)) if tangent_track_signed else None,
+        gimbal_joint_rate_min=joint_rate_min, gimbal_joint_rate_max=joint_rate_max,
+        gimbal_axis_rate_min=axis_rate_min, gimbal_axis_rate_max=axis_rate_max,
         odom_max_gap_ms=max_gap, odom_age_max_ms=odom_age_max,
         startup_first_odom_ms=(None if node.first_odom_after_goal is None or first_goal_at is None
                                else (node.first_odom_after_goal-first_goal_at)*1000),
@@ -1193,6 +1208,7 @@ if __name__ == '__main__':
     ap.add_argument('--startup-stale-ms', type=float, default=0.)
     ap.add_argument('--freshness-timeout-ms', type=float, default=0.)
     ap.add_argument('--axis-kd', type=float, default=.35)
+    ap.add_argument('--axis-max-rate', type=float, default=8.0)
     ap.add_argument('--axis-damping-source', default='joint', choices=('joint', 'axis'))
     ap.add_argument('--scan-angle-increment', type=float, default=None)
     ap.add_argument('--scan-stride', type=int, default=8)

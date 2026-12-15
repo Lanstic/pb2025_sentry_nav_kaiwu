@@ -123,6 +123,14 @@ def configs():
         rows.append(dict(name=f'wp_multi_low_axis{str(kd).replace(".", "")}',
                          group='axis', scene='low_chain', args=a,
                          trial=28, timeout=26))
+    # Gimbal relative-rate ceiling sweep for real-robot margin / aiming margin.
+    for rate in (3.0, 4.0, 4.5, 5.0, 6.0, 8.0):
+        a = common(2.65)
+        a[a.index('--gimbal-max-rate') + 1] = str(rate)
+        a += ['--freshness-timeout-ms', '125', '--axis-max-rate', '20']
+        rows.append(dict(name=f'gimbal_lim_{str(rate).replace(".", "")}',
+                         group='gimbal_limit', scene='chain_outer', args=a,
+                         trial=24, timeout=22))
     # Projection angular resolution single-variable check for low obstacles.
     for name, inc in (('scanres_720', 0.00872665), ('scanres_1440', 0.004363325)):
         a = common(2.8) + ['--freshness-timeout-ms', '125',
