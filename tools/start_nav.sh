@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run from the versioned release via ~/start_nav.sh. No boot-time goals or spin.
+# Run from the versioned release via ~/start_nav.sh. Starts the firmware
+# small-spin request (tracking==2) after activation; no boot-time goals.
 set -eo pipefail
 umask 077
 tools="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -111,9 +112,18 @@ done
 if (( i == 60 )); then echo "导航激活超时，查看 $run/navigation.log" >&2; exit 1; fi
 timeout 25s python3 "$tools/navigation_diagnostics/nav_health.py" --startup | tee "$run/health.json"
 verify_children
+spawn observer python3 "$tools/navigation_diagnostics/chassis_observer.py"
 spawn relay python3 "$tools/chassis_drive.py" --ros-args -p mode:=none \
     -p world_hold:=false -p max_linear_speed:=0.30 -p linear_command_scale:=0.70
 sleep 2
 verify_children
+# Firmware small-spin: tracking==2 gives CHASSIS_AUTO_SPIN (3 rad/s closed loop)
+# and gimbal world-angle hold. Spawn last; stop_owned sends SIGINT to it first,
+# and it publishes mode 0 for a short release window on exit.
+spawn spin python3 "$tools/nav_spin_request.py" \
+    --mode 2 --rate-hz 10.0 --release-sec 0.6
+sleep 1.5
+verify_children
 trap - EXIT INT TERM HUP
-echo '导航已激活。没有下发目标或开启自转。运动前须另行确认地图覆盖和现场安全。'
+echo '导航已激活，小陀螺自转（tracking==2，约 3 rad/s）与底盘观测已启用；云台保持当前朝向。'
+echo '运动前须另行确认地图覆盖和现场安全；发送 /cmd_mode_request=0 可关闭自转。'
