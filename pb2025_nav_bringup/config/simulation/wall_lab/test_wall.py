@@ -74,6 +74,16 @@ class Checks(unittest.TestCase):
         self.assertLess(w.dynamic_distance(0.0, 1.0, 3.0), 1.1)
         self.assertGreater(w.dynamic_distance(0.0, 1.0, 0.0), 1.9)
 
+    def test_dynamic_trace_fields_summary(self):
+        from full_chain_lab import summarize_dynamic
+        rows = [{'dynamic_clearance_m': 1.0}, {'dynamic_clearance_m': 0.12},
+                {'dynamic_clearance_m': 0.5}]
+        out = summarize_dynamic(rows, min_clearance_limit=0.10)
+        self.assertEqual(out['min_dynamic_clearance_m'], 0.12)
+        self.assertTrue(out['dynamic_pass'])
+        bad = summarize_dynamic(rows + [{'dynamic_clearance_m': 0.04}], 0.10)
+        self.assertFalse(bad['dynamic_pass'])
+
     def test_cdr(self):
         data = serialize(([0, 48_000_000], [[1., 2., 3.], [4., 5., 6.]], [1, 2]), 10)
         m = deserialize_message(data, CustomMsg)

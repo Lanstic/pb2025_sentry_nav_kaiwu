@@ -18,6 +18,8 @@ using Vec = ignition::math::Vector3d;
 struct Controls {
   double *out = nullptr;
   double vx = 0, vy = 0, spin = 0, rate = 0;
+  double dyn_x = 0, dyn_y = 0, dyn_z = 0, dyn_yaw = 0;
+  int dyn_enabled = 0;
   int tick = 0;
 };
 static Controls controls;
@@ -34,11 +36,20 @@ struct Drive : sim::System, sim::ISystemPreUpdate, sim::ISystemPostUpdate {
       base.EnableVelocityChecks(ecm);
       joint.EnablePositionCheck(ecm);
     }
+    auto dyn_entity = ecm.EntityByComponents(sim::components::Model(),
+                                             sim::components::Name("dyn0"));
+    if (dyn_entity != sim::kNullEntity && controls.dyn_enabled) {
+      sim::Model dyn(dyn_entity);
+      dyn.SetWorldPoseCmd(ecm, ignition::math::Pose3d(
+          controls.dyn_x, controls.dyn_y, controls.dyn_z,
+          0, 0, controls.dyn_yaw));
+    }
     Vec v = base.WorldLinearVelocity(ecm).value_or(Vec::Zero);
     double w = base.WorldAngularVelocity(ecm).value_or(Vec::Zero).Z();
     // Equivalent planar omni traction, with a shared acceleration budget.
     auto yaw = sim::worldPose(base.Entity(), ecm).Rot().Yaw();
-    auto [out, vx, vy, spin, rate, tick] = controls;
+    double vx = controls.vx, vy = controls.vy;
+    double spin = controls.spin, rate = controls.rate;
     Vec ref(vx * cos(yaw) - vy * sin(yaw), vx * sin(yaw) + vy * cos(yaw), 0);
     Vec a = (ref - v) / 0.060;
     a.Z(0);
@@ -78,6 +89,9 @@ extern "C" int arena_step(Arena *arena, double *u, double *out, int n) {
   a->vx = u[0]; a->vy = u[1];
   a->spin = std::clamp(u[2], -5., 5.);
   a->rate = std::clamp(u[3], -8., 8.);
+  a->dyn_enabled = u[4] != 0.0 ? 1 : 0;
+  a->dyn_x = u[5]; a->dyn_y = u[6]; a->dyn_z = u[7];
+  a->dyn_yaw = 0.0;
   return arena->server->Run(true, n, false) ? a->tick : -1;
 }
 extern "C" void arena_close(Arena *a) { delete a; }

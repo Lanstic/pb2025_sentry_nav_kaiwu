@@ -21,7 +21,12 @@ class Arena:
 
     def step(self, u, n=10):
         out = np.zeros((n, 8))
-        u = np.ascontiguousarray(u, dtype=float).reshape(4)
+        u = np.asarray(u, dtype=float).reshape(-1)
+        if u.size == 4:
+            u = np.r_[u, 0.0, 0.0, 0.0, 0.0]
+        if u.size != 8:
+            raise ValueError("arena step expects 4 or 8 control values")
+        u = np.ascontiguousarray(u)
         if self.lib.arena_step(self.handle, u, out, n) != n:
             raise RuntimeError("Gazebo step failed")
         return out

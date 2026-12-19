@@ -73,6 +73,49 @@ def path_fraction(path, distance):
     return point_at_distance(path, distance)
 
 
+def make_dynamic(opt):
+    scenario = getattr(opt, 'dynamic_scenario', 'none')
+    if scenario == 'none':
+        return None
+    speed = max(0.05, float(opt.dynamic_speed))
+    start = max(0.0, float(opt.dynamic_start))
+    size = (0.6, 0.6, 0.9)
+    if scenario == 'crossing':
+        # Move west->east across the straight x=0 path at y=2.0 after goal start.
+        waypoints = [(0.0, -3.0, 2.0), (start, -3.0, 2.0),
+                     (start + 6.0 / speed, 3.0, 2.0)]
+    elif scenario == 'headon':
+        # Approach the robot along the path from y=4.0 toward the origin.
+        waypoints = [(0.0, 0.0, 4.0), (start, 0.0, 4.0),
+                     (start + 4.0 / speed, 0.0, 0.0)]
+    else:
+        # Same-direction obstacle ahead, then abruptly stops after 1.5 s.
+        move_end = start + 1.5
+        y_end = 2.2 + 1.5 * speed
+        waypoints = [(0.0, 0.0, 2.2), (start, 0.0, 2.2),
+                     (move_end, 0.0, y_end), (move_end + 1000.0, 0.0, y_end)]
+    return {'waypoints': waypoints, 'size': size}
+
+
+def summarize_dynamic(rows, min_clearance_limit=0.10):
+    values = []
+    for row in rows:
+        value = row.get('dynamic_clearance_m')
+        if value is None or value == '':
+            continue
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            values.append(value)
+    if not values:
+        return dict(min_dynamic_clearance_m=None, dynamic_pass=True)
+    minimum = float(min(values))
+    return dict(min_dynamic_clearance_m=minimum,
+                dynamic_pass=bool(minimum >= float(min_clearance_limit)))
+
+
 def replace_value(obj):
     if isinstance(obj, dict):
         return {k: replace_value(v) for k, v in obj.items()}
@@ -204,6 +247,9 @@ class FullChain(Node):
         self.pattern_index = 0
         self.state = np.zeros(8)
         self.state_hist = [self.state.copy()]
+        self.world = world
+        self.dynamic_collisions = 0
+        self.min_dynamic_clearance = float('inf')
         self.arena = Arena(str(world_file_for(opt.out_scene)))
         self.cmd = Twist()
         self.cmd_t = None
@@ -398,6 +444,11 @@ class FullChain(Node):
         rate = -wz + float(np.clip(self.opt.gimbal_gain * err, -1.2, 1.2))
         return float(np.clip(rate, -self.opt.gimbal_max_rate, self.opt.gimbal_max_rate))
 
+    def dynamic_time(self):
+        if self.goal_sent_sim_time is None:
+            return 0.0
+        return max(0.0, self.sim_time - self.goal_sent_sim_time)
+
     def step(self, n=TICKS_PER_LOOP):
         for _ in range(n):
             cmd = self.odom_fresh()
@@ -411,12 +462,23 @@ class FullChain(Node):
             if self.opt.wheel_yaw_drift_per_m:
                 wz_cmd += self.opt.wheel_yaw_drift_per_m * speed
             rate = self.gimbal_rate(self.state)
-            self.state = self.arena.step([vx, vy, wz_cmd, rate], 1)[0]
+            dyn_pose = self.world.dynamic_pose(self.dynamic_time())
+            if dyn_pose is None:
+                dyn_u = [0.0, 0.0, 0.0, 0.0]
+            else:
+                dyn_u = [1.0, dyn_pose[0], dyn_pose[1], dyn_pose[2] / 2.0]
+            self.state = self.arena.step([vx, vy, wz_cmd, rate, *dyn_u], 1)[0]
             self.sim_time = float(self.state[0])
             if self.goal_sent_sim_time is None:
                 self.trial_t = 0.
             else:
                 self.trial_t = max(0., self.sim_time - self.goal_sent_sim_time)
+            if self.world.dynamic is not None:
+                dclear = (self.world.dynamic_distance(
+                    self.state[1], self.state[2], self.dynamic_time()) - RADIUS)
+                self.min_dynamic_clearance = min(self.min_dynamic_clearance, dclear)
+                if dclear < -0.02:
+                    self.dynamic_collisions += 1
             self.state_hist.append(self.state.copy())
             if len(self.state_hist) > 40:
                 self.state_hist = self.state_hist[-40:]
@@ -432,7 +494,9 @@ class FullChain(Node):
         self.pattern_index += 1
         parts = []
         for pattern in pair:
-            scan, _ = self.world.scan(states, pattern, self.rng, False, self.opt.scan_noise_scale)
+            scan, _ = self.world.scan(
+                states, pattern, self.rng, False, self.opt.scan_noise_scale,
+                sim_time=self.dynamic_time())
             parts.append(scan[1])
         pts = np.vstack(parts)[::self.opt.scan_stride]
         if self.opt.publish_raw:
@@ -556,6 +620,11 @@ class FullChain(Node):
             if margin < 0:
                 self.map_warning_frames += 1
         clearance = float(self.world.distance(s[1], s[2]) - RADIUS)
+        if self.world.dynamic is None:
+            dyn_clearance = None
+        else:
+            dyn_clearance = float(
+                self.world.dynamic_distance(s[1], s[2], self.dynamic_time()) - RADIUS)
         axis = wrap(float(s[3]) + float(s[7]) + math.pi/2)
         plan_tan = None
         if self.plan is not None and len(self.plan.poses) >= 2:
@@ -577,6 +646,7 @@ class FullChain(Node):
             cmd_ctrl_speed=math.hypot(self.cmd_ctrl.linear.x, self.cmd_ctrl.linear.y),
             gimbal_axis_deg=math.degrees(axis),
             plan_tangent_deg=plan_tan, clearance=clearance,
+            dynamic_clearance_m=dyn_clearance,
             odom_age_ms=odom_age, scan_age_ms=scan_age,
             map_margin=margin, pattern=self.pattern_index))
 
@@ -1020,8 +1090,14 @@ def summarize(node, opt, world, path, goal, params_file):
         axis_rate_min, axis_rate_max = float(dl.min()), float(dl.max())
     else:
         joint_rate_min = joint_rate_max = axis_rate_min = axis_rate_max = None
+    dyn_stats = summarize_dynamic(trace, 0.10)
+    if node.world.dynamic is not None and math.isfinite(node.min_dynamic_clearance):
+        dyn_stats['min_dynamic_clearance_m'] = float(node.min_dynamic_clearance)
     metrics = dict(
         scene=opt.scene, filter=opt.filter, min_height=opt.min_height,
+        dynamic_scenario=getattr(opt, 'dynamic_scenario', 'none'),
+        dynamic_collisions=int(getattr(node, 'dynamic_collisions', 0)),
+        **dyn_stats,
         spin_rate=opt.spin_rate, max_total_wz=opt.max_total_wz,
         gimbal_max_rate=opt.gimbal_max_rate, axis_max_rate=opt.axis_max_rate,
         plant_translation_gain=opt.plant_translation_gain,
@@ -1078,12 +1154,18 @@ def summarize(node, opt, world, path, goal, params_file):
             np.array([node.plan.poses[-1].pose.position.x,
                       node.plan.poses[-1].pose.position.y])-goal)),
     )
+    dynamic_ok = (getattr(opt, 'dynamic_scenario', 'none') == 'none' or
+                  (metrics['dynamic_collisions'] == 0 and
+                   metrics['min_dynamic_clearance_m'] is not None and
+                   metrics['min_dynamic_clearance_m'] >= 0.10))
+    metrics['dynamic_ok'] = bool(dynamic_ok)
     metrics['pass'] = bool(
         metrics['action_status'] == GoalStatus.STATUS_SUCCEEDED and
         metrics['waypoints_succeeded'] == metrics['waypoints_total'] and
         metrics['goal_error_final_m'] <= .15 and metrics['settled'] and
-        metrics['min_clearance_m'] >= .05 and metrics['speed_actual_max'] <= .42 and
-        metrics['localization_pass'] is True)
+        metrics['min_clearance_m'] >= .05 and
+        metrics['speed_actual_max'] <= float(opt.linear_limit) + .05 and
+        metrics['localization_pass'] is True and dynamic_ok)
     return metrics
 
 
@@ -1093,7 +1175,8 @@ def run(opt):
     (out / 'roslog').mkdir()
     os.environ['ROS_LOG_DIR'] = str(out / 'roslog')
     world_file = out / 'world.sdf'
-    world = World(opt.scene, world_file)
+    dynamic = make_dynamic(opt)
+    world = World(opt.scene, world_file, dynamic=dynamic)
     opt.out_scene = str(world_file)
     path = world.path
     params_file = build_params(
@@ -1102,7 +1185,8 @@ def run(opt):
         linear_limit=opt.linear_limit, smoother_accel=opt.smoother_accel,
         terrain_layer=opt.terrain_layer)
     (out / 'scene.json').write_text(json.dumps(
-        dict(path=path.tolist(), walls=world.boxes, low_boxes=world.low_boxes)))
+        dict(path=path.tolist(), walls=world.boxes, low_boxes=world.low_boxes,
+             dynamic=dynamic)))
     procs = []
     node = None
     try:
@@ -1251,7 +1335,11 @@ if __name__ == '__main__':
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--scene', default='low_chain',
                     choices=('low_chain', 'obstacle', 'outer', 'inner', 'parallel',
-                             'chain_obstacle', 'chain_outer'))
+                             'chain_obstacle', 'chain_outer', 'open'))
+    ap.add_argument('--dynamic-scenario', default='none',
+                    choices=('none', 'crossing', 'headon', 'stop'))
+    ap.add_argument('--dynamic-speed', type=float, default=0.6)
+    ap.add_argument('--dynamic-start', type=float, default=1.5)
     ap.add_argument('--nav-profile', default='current', choices=('current', 'b9'),
                     help='current production config or b9a4718-style navigation profile')
     ap.add_argument('--linear-limit', type=float, default=None,
