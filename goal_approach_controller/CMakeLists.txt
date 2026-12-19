@@ -11,6 +11,8 @@ find_package(nav2_util REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 
 add_library(${PROJECT_NAME} SHARED src/goal_approach_controller.cpp src/exact_goal_planner.cpp)
@@ -18,7 +20,7 @@ target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
 target_include_directories(${PROJECT_NAME} PRIVATE include)
 ament_target_dependencies(${PROJECT_NAME}
   geometry_msgs nav_msgs nav2_core nav2_costmap_2d nav2_util nav2_theta_star_planner pluginlib
-  rclcpp rclcpp_lifecycle tf2_ros)
+  rclcpp rclcpp_lifecycle std_msgs tf2 tf2_ros)
 
 pluginlib_export_plugin_description_file(nav2_core goal_approach_controller_plugin.xml)
 install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION lib)

@@ -93,6 +93,8 @@ private:
   std::string output_cmd_vel_topic_;
   std::string chassis_frame_;
   std::string chassis_yaw_joint_;
+  std::string base_frame_mode_{"chassis"};
+  double feedback_joint_yaw_{0.0};
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr chassis_joint_sub_;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr chassis_motion_sub_;
   geometry_msgs::msg::Twist::ConstSharedPtr chassis_motion_;

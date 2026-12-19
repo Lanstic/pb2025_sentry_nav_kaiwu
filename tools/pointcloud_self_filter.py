@@ -224,15 +224,12 @@ class SelfFilter(Node):
 
 
 def main():
-    rclpy.init()
-    node = SelfFilter()
+    from nav_sensor_spin import run_sensor
+
     try:
-        rclpy.spin(node)
+        run_sensor(SelfFilter)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
-    finally:
-        node.destroy_node()
-        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

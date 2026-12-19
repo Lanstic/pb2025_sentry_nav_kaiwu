@@ -153,6 +153,7 @@ class ChassisObserver(Node):
         self.estimator = ChassisEstimator(alpha=args.filter_alpha)
         self.args = args
         self.publisher = self.create_publisher(Float64MultiArray, args.output_topic, 10)
+        self._joint_idx = None
         self.create_subscription(JointState, args.joint_topic, self.on_joint, 50)
         self.create_subscription(Twist, args.motion_topic, self.on_motion, 50)
         self.create_subscription(Twist, args.cmd_vel_topic, self.on_cmd, 20)
@@ -174,11 +175,19 @@ class ChassisObserver(Node):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def on_joint(self, msg):
-        values = dict(zip(msg.name, msg.position))
+        idx = self._joint_idx
+        if idx is None:
+            try:
+                idx = (msg.name.index('gimbal_yaw_joint'),
+                       msg.name.index('gimbal_yaw_odom_joint'))
+            except (AttributeError, ValueError):
+                return
+            self._joint_idx = idx
         try:
-            gimbal_yaw = float(values['gimbal_yaw_joint'])
-            joint_yaw = float(values['gimbal_yaw_odom_joint'])
-        except (KeyError, TypeError, ValueError):
+            gimbal_yaw = float(msg.position[idx[0]])
+            joint_yaw = float(msg.position[idx[1]])
+        except (IndexError, TypeError, ValueError):
+            self._joint_idx = None
             return
         self.estimator.update_joint(self.now(), gimbal_yaw, joint_yaw)
 
@@ -244,7 +253,7 @@ def parse_args(argv=None):
     parser.add_argument('--output-topic', default='/chassis_observation')
     parser.add_argument('--filter-alpha', type=float, default=0.2,
                         help='derivative low-pass alpha per joint sample')
-    parser.add_argument('--publish-rate', type=float, default=20.0)
+    parser.add_argument('--publish-rate', type=float, default=5.0)
     parser.add_argument('--log-rate', type=float, default=1.0)
     parser.add_argument('--csv', default=None, help='optional CSV output path')
     parser.add_argument('--duration', type=float, default=0.0,

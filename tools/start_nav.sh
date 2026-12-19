@@ -6,10 +6,50 @@ umask 077
 tools="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 state="$HOME/.local/state/sentry_nav"
 action=${1:-start}
+map_selection=""
+map_rviz=False
+usage='用法: bash ~/start_nav.sh [check|status|stop|rviz] | map <地图目录或world名> [rviz]'
 case "$action" in
-    start|rviz|stop|status|check) ;;
-    *) echo "用法 bash ~/start_nav.sh [check|status|stop|rviz]" >&2; exit 2 ;;
+    start|rviz|stop|status|check)
+        [[ $# -le 1 ]] || { echo "$usage" >&2; exit 2; }
+        ;;
+    map)
+        map_selection=${2:-}
+        [[ -n "$map_selection" ]] || { echo "$usage" >&2; exit 2; }
+        if [[ $# -eq 3 && ${3:-} == rviz ]]; then
+            map_rviz=True
+        elif [[ $# -ne 2 ]]; then
+            echo "$usage" >&2
+            exit 2
+        fi
+        ;;
+    *) echo "$usage" >&2; exit 2 ;;
 esac
+
+# Optional deployment overrides (no file edits needed):
+#   SENTRY_NAV_SPEED_POLICY=rl|rule (default rl)
+#   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50
+speed_policy=${SENTRY_NAV_SPEED_POLICY:-rl}
+speed_levels=${SENTRY_NAV_SPEED_LEVELS:-0.0,0.15,0.30,0.50}
+if [[ $action != stop && $action != status ]]; then
+    case "$speed_policy" in
+        rl|rule) ;;
+        *) echo 'SENTRY_NAV_SPEED_POLICY 仅支持 rl 或 rule。' >&2; exit 2 ;;
+    esac
+    if ! speed_levels="$(python3 -c '
+import sys
+try:
+    vals = sorted({float(x) for x in sys.argv[1].split(",")})
+    if not vals or vals[0] < 0 or vals[-1] <= 0 or vals[-1] > 0.5 + 1e-9:
+        raise ValueError
+    print(",".join(f"{v:.3f}" for v in vals))
+except Exception:
+    raise SystemExit(1)
+' "$speed_levels")"; then
+        echo 'SENTRY_NAV_SPEED_LEVELS 无效（需 0~0.5 的逗号分隔数值）。' >&2
+        exit 2
+    fi
+fi
 
 # Do not signal any process that was not started and recorded by this launcher.
 alive() {
@@ -28,18 +68,12 @@ running() {
     return 1
 }
 
+managed_processes() {
+    python3 "$tools/navigation_diagnostics/nav_processes.py" "$1"
+}
+
 stop_owned() {
-    local label pid born i
-    [[ -s "$state/pids" ]] || return 0
-    while read -r label pid born; do
-        if alive "$pid" "$born"; then kill -INT "$pid" 2>/dev/null || true; fi
-    done < <(tac "$state/pids")
-    for ((i=0;i<100;i++)); do
-        if ! running; then rm -f "$state/pids"; return 0; fi
-        sleep .2
-    done
-    echo "仍有进程未退出，保留 $state/pids，请核查日志。" >&2
-    return 1
+    managed_processes stop
 }
 
 if [[ $action != check ]]; then
@@ -50,16 +84,45 @@ fi
 if [[ $action == stop ]]; then stop_owned; exit 0; fi
 source "$tools/nav_env.sh"
 cd "$NAV_RELEASE"
+share="$NAV_RELEASE/install/pb2025_nav_bringup/share/pb2025_nav_bringup"
 if [[ $action == status ]]; then
-    running || { echo '没有本入口管理的进程。'; exit 1; }
+    if ! running; then
+        managed_processes check && echo '没有本入口管理的进程。'
+        exit 1
+    fi
     exec python3 "$tools/navigation_diagnostics/nav_health.py"
 fi
-python3 "$tools/navigation_diagnostics/nav_preflight.py"
+if [[ $action == map ]]; then
+    map_selection="${map_selection%/}"
+    if [[ -d "$map_selection" ]]; then
+        map_yaml="$map_selection/map.yaml"
+        prior_pcd="$map_selection/scans.pcd"
+    elif [[ -f "$map_selection" ]]; then
+        map_yaml="$map_selection"
+        prior_pcd="$(dirname "$map_selection")/scans.pcd"
+    elif [[ "$map_selection" == */* ]]; then
+        echo "找不到地图目录或 YAML: $map_selection" >&2
+        exit 1
+    else
+        map_yaml="$share/map/reality/$map_selection.yaml"
+        prior_pcd="$share/pcd/reality/$map_selection.pcd"
+    fi
+    python3 "$tools/navigation_diagnostics/nav_preflight.py" --mode map \
+        --map "$map_yaml" --prior-pcd "$prior_pcd"
+else
+    python3 "$tools/navigation_diagnostics/nav_preflight.py"
+fi
 if [[ $action == check ]]; then exit 0; fi
 
-if running || fuser /dev/ttyACM0 >/dev/null 2>&1 ||
+if ! managed_processes check; then
+    echo '未启动第二套导航，请先用 bash ~/start_nav.sh stop 停止原实例。' >&2
+    exit 1
+fi
+if fuser /dev/ttyACM0 >/dev/null 2>&1 ||
     ss -Hlun | grep -E ':(56101|56201|56301|56401|56501)[[:space:]]' >/dev/null; then
-    echo '原有进程或设备仍在使用，未启动第二套导航。' >&2
+    echo '设备仍在使用，未启动第二套导航。' >&2
+    fuser -v /dev/ttyACM0 >&2 || true
+    ss -Hlunp | grep -E ':(56101|56201|56301|56401|56501)[[:space:]]' >&2 || true
     exit 1
 fi
 [[ -r /dev/ttyACM0 && -w /dev/ttyACM0 ]] || { echo '串口不可用。' >&2; exit 1; }
@@ -89,23 +152,77 @@ verify_children() {
 }
 
 rviz=False
-if [[ $action == rviz ]]; then rviz=True; fi
+use_slam=True
+if [[ $action == rviz ]]; then
+    rviz=True
+    export SENTRY_NAV_PIN_RVIZ_NAV2="${SENTRY_NAV_PIN_RVIZ_NAV2:-1}"
+elif [[ $action == map ]]; then
+    use_slam=False
+    if [[ $map_rviz == True ]]; then
+        rviz=True
+        export SENTRY_NAV_PIN_RVIZ_NAV2="${SENTRY_NAV_PIN_RVIZ_NAV2:-1}"
+    fi
+fi
 spawn driver ros2 launch standard_robot_pp_ros2 standard_robot_pp_ros2.launch.py \
     use_gimbal_manager:=False use_robot_description:=False use_respawn:=False
 sleep 1.5
 verify_children
 spawn filter python3 "$tools/pointcloud_self_filter.py" --ros-args -p filter_ground:=true
+# Tuned rule/RL speed policy: controller -> smoother -> context_speed_limiter
+# -> fake_vel_transform -> relay. Hard obstacle/recovery caps stay inside node.
+speed_limit_args=(
+    -p "levels:=[$speed_levels]"
+    -p open_clearance:=0.600000
+    -p narrow_clearance:=0.420000
+    -p narrow_min_speed:=0.300000
+    -p obstacle_stop:=0.900000
+    -p obstacle_margin:=0.400000
+    -p obstacle_decel:=3.000000
+    -p lat_accel:=2.500000
+    -p recovery_level:=0.500000
+    -p upshift_hold_s:=0.150000
+    -p accel_rate:=4.000000
+    -p decel_rate:=4.000000
+    -p corridor_half_width:=0.600000
+    -p obstacle_corridor_half_width:=0.300000
+    -p lookahead:=1.200000
+)
+if [[ $speed_policy == rl ]]; then
+    speed_limit_args+=(-p "policy_file:=$tools/speed_policy.json")
+fi
+spawn speedlimit python3 "$tools/context_speed_limiter.py" --ros-args \
+    -r __node:=context_speed_limiter \
+    -p input_topic:=/cmd_vel_nav2_result \
+    -p output_topic:=/cmd_vel_speed_limited \
+    "${speed_limit_args[@]}"
 # The encoder supplies base_footprint -> gimbal_yaw. Only the aligned
-# lidar frame and map -> odom are static in the SLAM profile.
-spawn navigation ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py \
-    slam:=True use_mppi:=True mppi_profile:=chassis use_composition:=False \
-    use_imu_rotator:=True use_robot_state_pub:=False use_terrain:=False \
-    use_rviz:="$rviz" use_joy_teleop:=False use_respawn:=False
+# lidar frame is static in the chassis profile; map -> odom comes from SLAM
+# or, in map mode, from small_gicp relocalization against the prior PCD.
+nav_args=(slam:="$use_slam" use_mppi:=True mppi_profile:=chassis use_composition:=False
+          use_imu_rotator:=True use_robot_state_pub:=False use_terrain:=True
+          use_rviz:="$rviz" use_joy_teleop:=False use_respawn:=False)
+if [[ $action == map ]]; then
+    nav_args+=("map:=$map_yaml" "prior_pcd_file:=$prior_pcd")
+fi
+spawn navigation ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py "${nav_args[@]}"
+if [[ $action == map ]]; then
+    # slam_launch normally starts the cloud->scan projector; prior-map
+    # localization uses localization_launch, so start it here for nav2/health.
+    # Run the executable directly: the `ros2 run` Python wrapper does not
+    # forward SIGINT to its child, leaving both alive on stop.
+    laserscan_prefix="$(ros2 pkg prefix pointcloud_to_laserscan)"
+    spawn laserscan "$laserscan_prefix/lib/pointcloud_to_laserscan/pointcloud_to_laserscan_node" \
+        --ros-args --params-file "$share/config/reality/nav2_params.yaml" \
+        -r __node:=pointcloud_to_laserscan -r cloud_in:=cloud_no_self -r scan:=obstacle_scan
+fi
 for ((i=0;i<60;i++)); do
     verify_children
-    if grep -qE '\[lifecycle_manager_slam\].*Managed nodes are active' "$run/navigation.log" &&
-       grep -qE '\[lifecycle_manager_navigation\].*Managed nodes are active' "$run/navigation.log"; then
-        break
+    if grep -qE '\[lifecycle_manager_navigation\].*Managed nodes are active' "$run/navigation.log"; then
+        if [[ $action == map ]]; then
+            grep -qE '\[lifecycle_manager_localization\].*Managed nodes are active' "$run/navigation.log" && break
+        else
+            grep -qE '\[lifecycle_manager_slam\].*Managed nodes are active' "$run/navigation.log" && break
+        fi
     fi
     sleep 1
 done
@@ -113,17 +230,26 @@ if (( i == 60 )); then echo "导航激活超时，查看 $run/navigation.log" >&
 timeout 25s python3 "$tools/navigation_diagnostics/nav_health.py" --startup | tee "$run/health.json"
 verify_children
 spawn observer python3 "$tools/navigation_diagnostics/chassis_observer.py"
-spawn relay python3 "$tools/chassis_drive.py" --ros-args -p mode:=none \
-    -p world_hold:=false -p max_linear_speed:=0.30 -p linear_command_scale:=0.70
+spawn relay python3 "$tools/nav_relay.py" --ros-args -p mode:=none \
+    -p world_hold:=false -p max_linear_speed:=0.5 -p linear_command_scale:=0.70 \
+    -p spin_rate:=3.0 -p max_total_wz:=3.0
 sleep 2
 verify_children
 # Firmware small-spin: tracking==2 gives CHASSIS_AUTO_SPIN (3 rad/s closed loop)
-# and gimbal world-angle hold. Spawn last; stop_owned sends SIGINT to it first,
-# and it publishes mode 0 for a short release window on exit.
+# and gimbal world-angle hold. Spawn last so stop_owned signals it first; it
+# publishes mode 0 for a short release window on exit.
 spawn spin python3 "$tools/nav_spin_request.py" \
     --mode 2 --rate-hz 10.0 --release-sec 0.6
 sleep 1.5
 verify_children
 trap - EXIT INT TERM HUP
-echo '导航已激活，小陀螺自转（tracking==2，约 3 rad/s）与底盘观测已启用；云台保持当前朝向。'
-echo '运动前须另行确认地图覆盖和现场安全；发送 /cmd_mode_request=0 可关闭自转。'
+if [[ $action == map ]]; then
+    echo '先验地图导航已激活（未启动 SLAM/建图，small_gicp 使用先验 PCD 定位）。'
+    echo "地图: $map_yaml"
+    echo "先验 PCD: $prior_pcd"
+else
+    echo '导航已激活。'
+fi
+echo "速度限制器已启用：policy=$speed_policy，档位=[$speed_levels] m/s。"
+echo '小陀螺自转（tracking==2，约 3 rad/s）与底盘观测已启用；云台保持当前朝向。'
+echo '运动前须另行确认地图覆盖和现场安全；bash ~/start_nav.sh stop 停止，发送 /cmd_mode_request=0 可关闭自转。'

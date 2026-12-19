@@ -52,18 +52,21 @@ def test_nearby_vertical_edge_overrides_floor_fit():
 @pytest.mark.parametrize("exc", [KeyboardInterrupt, ExternalShutdownException])
 def test_shutdown_after_signal_is_idempotent(monkeypatch, exc):
     import pointcloud_self_filter as module
-    import rclpy
+    import nav_sensor_spin
     from types import SimpleNamespace
 
     destroyed = []
     monkeypatch.setattr(module, 'SelfFilter',
                         lambda: SimpleNamespace(destroy_node=lambda: destroyed.append(True)))
+    monkeypatch.setattr(nav_sensor_spin.rclpy, 'init', lambda *a, **k: None)
+    monkeypatch.setattr(nav_sensor_spin.rclpy, 'ok', lambda: True)
+    monkeypatch.setattr(nav_sensor_spin.rclpy, 'try_shutdown', lambda: None)
+    monkeypatch.setattr(nav_sensor_spin.signal, 'signal', lambda *a: None)
 
-    def already_stopped(node):
-        rclpy.shutdown()
+    def already_stopped(node, timeout_sec=0.1):
         raise exc
 
-    monkeypatch.setattr(rclpy, 'spin', already_stopped)
+    monkeypatch.setattr(nav_sensor_spin.rclpy, 'spin_once', already_stopped)
     module.main()
     assert destroyed == [True]
 

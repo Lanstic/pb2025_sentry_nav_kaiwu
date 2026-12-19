@@ -15,13 +15,24 @@
 
 import os
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, EmitEvent, RegisterEventHandler
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+
+def rviz_environment():
+    """Keep the Humble Nav2 panel library mapped until RViz exits."""
+    if os.environ.get("SENTRY_NAV_PIN_RVIZ_NAV2") != "1":
+        return {}
+    plugin = os.path.join(get_package_prefix("nav2_rviz_plugins"), "lib", "libnav2_rviz_plugins.so")
+    if not os.path.isfile(plugin):
+        raise FileNotFoundError(plugin)
+    previous = os.environ.get("LD_PRELOAD")
+    return {"LD_PRELOAD": plugin + (":" + previous if previous else "")}
 
 
 def generate_launch_description():
@@ -52,6 +63,7 @@ def generate_launch_description():
     start_rviz_cmd = Node(
         package="rviz2",
         executable="rviz2",
+        additional_env=rviz_environment(),
         namespace=namespace,
         arguments=["-d", rviz_config_file],
         output="screen",

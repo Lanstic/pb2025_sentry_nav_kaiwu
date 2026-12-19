@@ -64,6 +64,11 @@ def select_mppi_params(context, config_dir):
     for node, configuration in overrides.items():
         params[node]["ros__parameters"].update(configuration["ros__parameters"])
 
+    if profile == "chassis":
+        # Theta* allow_unknown defaults to true; never route through unknown
+        # cells in either SLAM or prior-map localization mode.
+        params["planner_server"]["ros__parameters"]["GridBased"]["allow_unknown"] = False
+
     pad_slam = profile == "chassis" and IfCondition(LaunchConfiguration("slam")).evaluate(context)
     if pad_slam:
         # Never route through the unobserved border. Keep the original SLAM map
@@ -73,7 +78,6 @@ def select_mppi_params(context, config_dir):
         grid["track_unknown_space"] = True
         # Before the first /map, cover the SLAM start pose with unknown cells.
         grid.update(width=5, height=5, origin_x=-2.5, origin_y=-2.5)
-        params["planner_server"]["ros__parameters"]["GridBased"]["allow_unknown"] = False
 
     temporary = TemporaryDirectory(prefix="pb2025-mppi-")
     merged = Path(temporary.name) / "nav2_params.yaml"
@@ -93,6 +97,23 @@ def select_mppi_params(context, config_dir):
                 arguments=[
                     "--frame-id", scan_params["robot_base_frame"],
                     "--child-frame-id", scan_params["lidar_frame"],
+                ],
+            )
+        )
+        actions.append(
+            Node(
+                package="tf2_ros",
+                executable="static_transform_publisher",
+                name="lidar_physical_tf",
+                arguments=[
+                    "--x", "0.0",
+                    "--y", "0.15",
+                    "--z", "0.42",
+                    "--roll", "0.0",
+                    "--pitch", "1.0471975512",
+                    "--yaw", "1.5707963268",
+                    "--frame-id", scan_params["robot_base_frame"],
+                    "--child-frame-id", "livox_physical",
                 ],
             )
         )
@@ -300,7 +321,8 @@ def generate_launch_description():
     )
 
     imu_rotator_node = Node(
-        package="sentry_robot_comm",
+        # Same ImuFrameRotator class with cooperative SIGINT handling.
+        package="pb2025_nav_bringup",
         executable="imu_frame_rotator",
         name="imu_frame_rotator",
         output="screen",

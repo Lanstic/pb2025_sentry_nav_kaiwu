@@ -90,6 +90,11 @@ def make_dynamic(opt):
         # Approach the westbound robot from ahead (x=-4.0 toward the origin).
         waypoints = [(0.0, -4.0, 0.0), (start, -4.0, 0.0),
                      (start + 4.0 / speed, 0.0, 0.0)]
+    elif scenario == 'trap':
+        # Static obstacle close to the start so the robot begins inside its
+        # costmap inflation zone (used to test inflation-zone escape).
+        trap_x = float(getattr(opt, 'trap_x', -0.78))
+        waypoints = [(0.0, trap_x, 0.0), (1000.0, trap_x, 0.0)]
     else:
         # Same-direction obstacle ahead, then abruptly stops after 1.5 s.
         move_end = start + 1.5
@@ -131,7 +136,9 @@ def replace_value(obj):
 def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_heading=0.1,
                  scan_angle_increment=None, nav_profile='current', linear_limit=0.30,
                  smoother_accel=4.5, terrain_layer=False, use_speed_limiter=False,
-                 localization_map=None):
+                 localization_map=None, fake_base_mode='chassis', backup_plugin='stock',
+                 progress_time=None, progress_radius=None, traversal_cost=None,
+                 proactive_escape_cost=None):
     bringup = ROOT / 'pb2025_nav_bringup'
     directory = bringup / 'config/reality'
     params = yaml.safe_load((directory / 'nav2_params.yaml').read_text().replace(
@@ -158,10 +165,24 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
         else:
             cm['static_layer']['map_topic'] = (
                 '/global_grid_input' if name == 'global_costmap' else '/map')
+    if traversal_cost is not None:
+        params['planner_server']['ros__parameters']['GridBased']['w_traversal_cost'] = float(
+            traversal_cost)
+    if proactive_escape_cost is not None:
+        params['controller_server']['ros__parameters']['FollowPath']['proactive_escape_cost'] = float(
+            proactive_escape_cost)
+    if progress_time is not None:
+        params['controller_server']['ros__parameters'].setdefault(
+            'progress_checker', {})['movement_time_allowance'] = float(progress_time)
+    if progress_radius is not None:
+        params['controller_server']['ros__parameters'].setdefault(
+            'progress_checker', {})['required_movement_radius'] = float(progress_radius)
     params['planner_server']['ros__parameters']['GridBased']['allow_unknown'] = False
-    # The stock BackUp behavior keeps the BT recovery server loadable in
-    # simulation even when the optional custom behavior plugin is unavailable.
-    params['behavior_server']['ros__parameters']['backup']['plugin'] = 'nav2_behaviors/BackUp'
+    # Use the production free-space recovery plugin when requested; otherwise
+    # fall back to stock BackUp for configurations without pb_nav2_plugins.
+    params['behavior_server']['ros__parameters']['backup']['plugin'] = (
+        'pb_nav2_behaviors/BackUpFreeSpace' if backup_plugin == 'free_space'
+        else 'nav2_behaviors/BackUp')
     if not localization_map:
         params['global_costmap']['global_costmap']['ros__parameters'].update(
             width=5, height=5, origin_x=-2.5, origin_y=-2.5)
@@ -216,7 +237,8 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
             chassis_frame='base_footprint',
             chassis_joint_topic='serial/gimbal_joint_state',
             chassis_yaw_joint='gimbal_yaw_odom_joint',
-            chassis_motion_topic='serial/robot_motion')
+            chassis_motion_topic='serial/robot_motion',
+            base_frame_mode=fake_base_mode)
     else:
         params['fake_vel_transform']['ros__parameters'].update(
             spin_while_moving=True, init_spin_speed=0.0, always_spin=False)
@@ -263,6 +285,7 @@ class FullChain(Node):
         self.pattern_index = 0
         self.state = np.zeros(8)
         self.state_hist = [self.state.copy()]
+        self.odom_delay_s = max(0., float(getattr(opt, 'odom_delay_ms', 0.)) / 1000.)
         self.world = world
         self.dynamic_collisions = 0
         self.min_dynamic_clearance = float('inf')
@@ -560,6 +583,21 @@ class FullChain(Node):
             self.first_odom_after_goal = time.monotonic()
         stamp = now.to_msg()
         s = self.state
+        if self.odom_delay_s > 0.0:
+            if len(self.state_hist) > 1:
+                target_t = self.sim_time - self.odom_delay_s
+                candidate = min(self.state_hist,
+                                key=lambda row: abs(float(row[0]) - target_t))
+                if float(candidate[0]) <= self.sim_time:
+                    s = candidate
+            delay_ns = int(round(self.odom_delay_s * 1e9))
+            sec = stamp.sec
+            nsec = stamp.nanosec - delay_ns
+            while nsec < 0:
+                nsec += 1000000000
+                sec -= 1
+            stamp.sec = sec
+            stamp.nanosec = nsec
         base_yaw = float(s[3])
         lidar_yaw = base_yaw + float(s[7])
         od = Odometry()
@@ -874,7 +912,8 @@ def launch_nodes(opt, params_file, out):
     spawn('lidar_axis_controller', [
         sys.executable, str(ROOT / 'tools/lidar_axis_controller.py'), '--ros-args',
         '-r', '__node:=lidar_axis_controller',
-        '-p', 'enabled:=true', '-p', 'target_mode:=tangent',
+        '-p', f'enabled:={"false" if getattr(opt, "gimbal_hold", False) else "true"}',
+        '-p', 'target_mode:=tangent',
         '-p', f'max_rate:={opt.axis_max_rate}',
         '-p', f'kd:={opt.axis_kd}',
         '-p', f'damping_source:={opt.axis_damping_source}'])
@@ -1252,7 +1291,13 @@ def run(opt):
         linear_limit=opt.linear_limit, smoother_accel=opt.smoother_accel,
         terrain_layer=opt.terrain_layer,
         use_speed_limiter=getattr(opt, 'use_speed_limiter', False),
-        localization_map=localization_map)
+        localization_map=localization_map,
+        fake_base_mode=getattr(opt, 'fake_base_mode', 'chassis'),
+        backup_plugin=getattr(opt, 'backup_plugin', 'stock'),
+        progress_time=getattr(opt, 'progress_time', None),
+        progress_radius=getattr(opt, 'progress_radius', None),
+        traversal_cost=getattr(opt, 'traversal_cost', None),
+        proactive_escape_cost=getattr(opt, 'proactive_escape_cost', None))
     (out / 'scene.json').write_text(json.dumps(
         dict(path=path.tolist(), walls=world.boxes, low_boxes=world.low_boxes,
              dynamic=dynamic, localization_map=str(localization_map) if localization_map else None)))
@@ -1406,9 +1451,11 @@ if __name__ == '__main__':
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--scene', default='low_chain',
                     choices=('low_chain', 'obstacle', 'outer', 'inner', 'parallel',
-                             'chain_obstacle', 'chain_outer', 'open'))
+                             'chain_obstacle', 'chain_outer', 'open', 'open_trap'))
     ap.add_argument('--dynamic-scenario', default='none',
-                    choices=('none', 'crossing', 'headon', 'stop'))
+                    choices=('none', 'crossing', 'headon', 'stop', 'trap'))
+    ap.add_argument('--trap-x', type=float, default=-0.78,
+                    help='static obstacle center x for --dynamic-scenario trap')
     ap.add_argument('--dynamic-speed', type=float, default=0.6)
     ap.add_argument('--dynamic-start', type=float, default=1.5)
     ap.add_argument('--localization-map', default=None,
@@ -1444,6 +1491,22 @@ if __name__ == '__main__':
     ap.add_argument('--filter', default='full', choices=('raw', 'cylinder', 'ground', 'full'))
     ap.add_argument('--min-height', type=float, default=-.35)
     ap.add_argument('--spin-rate', type=float, default=3.)
+    ap.add_argument('--odom-delay-ms', type=float, default=0.,
+                    help='publish odometry/TF pose delayed by this many ms while joint stays current')
+    ap.add_argument('--gimbal-hold', action='store_true',
+                    help='hold gimbal world yaw (disable tangent lidar aiming, matching real nav)')
+    ap.add_argument('--fake-base-mode', default='chassis', choices=('chassis', 'gimbal'),
+                    help='fake_vel_transform base_frame_mode; gimbal keeps Nav2 frame world-held')
+    ap.add_argument('--backup-plugin', default='stock', choices=('stock', 'free_space'),
+                    help='behavior_server backup plugin for recovery tests')
+    ap.add_argument('--progress-time', type=float, default=None,
+                    help='override controller progress checker movement_time_allowance')
+    ap.add_argument('--progress-radius', type=float, default=None,
+                    help='override controller progress checker required_movement_radius')
+    ap.add_argument('--traversal-cost', type=float, default=None,
+                    help='override Theta* w_traversal_cost')
+    ap.add_argument('--proactive-escape-cost', type=float, default=None,
+                    help='override controller proactive inflation escape trigger cost')
     ap.add_argument('--max-total-wz', type=float, default=3.)
     ap.add_argument('--gimbal-max-rate', type=float, default=3.)
     ap.add_argument('--gimbal-gain', type=float, default=8.)

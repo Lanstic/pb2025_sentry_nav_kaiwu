@@ -70,12 +70,19 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
   chassis_frame_ = declare_parameter<std::string>("chassis_frame", "");
+  base_frame_mode_ = declare_parameter<std::string>("base_frame_mode", "chassis");
+  if (base_frame_mode_ != "chassis" && base_frame_mode_ != "gimbal") {
+    throw std::invalid_argument("base_frame_mode must be 'chassis' or 'gimbal'");
+  }
   if (!chassis_frame_.empty()) {
     if (!spin_while_moving_ || always_spin_ || spin_speed_ != 0.0f ||
       chassis_frame_ == robot_base_frame_ || chassis_frame_ == fake_robot_base_frame_)
     {
       throw std::invalid_argument(
               "Chassis frame requires a distinct frame, odometry-gated commands and zero spin");
+    }
+    if (base_frame_mode_ == "gimbal" && fake_robot_base_frame_ == robot_base_frame_) {
+      throw std::invalid_argument("Gimbal base frame mode requires a distinct fake frame");
     }
     const auto joint_topic =
       declare_parameter<std::string>("chassis_joint_topic", "serial/gimbal_joint_state");
@@ -209,10 +216,11 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
         last_imu_wall_ != std::chrono::steady_clock::time_point{} &&
         std::chrono::steady_clock::now() - last_imu_wall_ < std::chrono::milliseconds(300);
       if (!chassis_frame_.empty()) {
+        double joint_at_odom = 0.0;
         try {
           const auto transform = chassis_joint_tf_.lookupTransform(
             chassis_frame_, robot_base_frame_, tf2::TimePoint(std::chrono::nanoseconds(stamp)));
-          current_robot_base_angle_ = tf2::getYaw(transform.transform.rotation);
+          joint_at_odom = tf2::getYaw(transform.transform.rotation);
         } catch (const tf2::TransformException & ex) {
           const auto lead = stamp - last_chassis_joint_stamp_;
           if (last_chassis_joint_received_ == std::chrono::steady_clock::time_point{} ||
@@ -222,7 +230,16 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
               get_logger(), *get_clock(), 2000, "No chassis yaw at odometry time: %s", ex.what());
             return;
           }
-          current_robot_base_angle_ = chassis_joint_yaw_;
+          joint_at_odom = chassis_joint_yaw_;
+        }
+        if (base_frame_mode_ == "gimbal") {
+          // Keep the Nav2 base frame aligned with the world-hold gimbal so a
+          // stale pose cannot rotate commands while the chassis spins.
+          current_robot_base_angle_ = 0.0;
+          feedback_joint_yaw_ = joint_at_odom;
+        } else {
+          current_robot_base_angle_ = joint_at_odom;
+          feedback_joint_yaw_ = 0.0;
         }
       } else if (imu_fresh) {
         double err = yaw - current_robot_base_angle_;
@@ -272,11 +289,22 @@ void FakeVelTransform::publishFakeOdometry(
   const auto & oldest = odometry_history_.front();
   const auto elapsed_ns = stamp - oldest.stamp;
   // In chassis mode the fake frame is aligned with the wheel feedback axes.
+  // In gimbal mode the fake frame keeps the gimbal's world orientation, so the
+  // chassis-frame wheel feedback must be rotated into the gimbal frame.
   if (chassis_motion_ &&
     std::chrono::steady_clock::now() - last_chassis_motion_received_ <= CHASSIS_MOTION_TIMEOUT)
   {
-    output.twist.twist.linear.x = chassis_motion_->linear.x;
-    output.twist.twist.linear.y = chassis_motion_->linear.y;
+    const double mx = chassis_motion_->linear.x;
+    const double my = chassis_motion_->linear.y;
+    if (base_frame_mode_ == "gimbal") {
+      const double c = std::cos(feedback_joint_yaw_);
+      const double s = std::sin(feedback_joint_yaw_);
+      output.twist.twist.linear.x = mx * c + my * s;
+      output.twist.twist.linear.y = -mx * s + my * c;
+    } else {
+      output.twist.twist.linear.x = mx;
+      output.twist.twist.linear.y = my;
+    }
   } else if (elapsed_ns >= ODOMETRY_MIN_WINDOW_NS) {
     const double seconds = elapsed_ns * 1e-9;
     const auto yaw = tf2::getYaw(fake_orientation);
@@ -305,8 +333,9 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
       return;
     }
 
-    const auto command = transformVelocity(
-      msg, chassis_frame_.empty() ? current_robot_base_angle_ : chassis_joint_yaw_);
+    const double yaw_diff = (base_frame_mode_ == "gimbal") ? 0.0 :
+      (chassis_frame_.empty() ? current_robot_base_angle_ : chassis_joint_yaw_);
+    const auto command = transformVelocity(msg, yaw_diff);
     fixed_motion_active_ = command.linear.x != 0.0 || command.linear.y != 0.0;
     cmd_vel_chassis_pub_->publish(command);
     return;

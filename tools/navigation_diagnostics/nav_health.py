@@ -1,6 +1,6 @@
 """Read-only startup and status probe. This does not certify path clearance."""
 import argparse
-from collections import deque
+from collections import Counter, deque
 import json
 import math
 import time
@@ -24,14 +24,29 @@ class Window:
     """Discard the whole qualification window on gaps or stale sensor data."""
     def __init__(self):
         self.samples = deque(maxlen=20)
+        self.resets = Counter()
+        self.last_stamp = self.last_delay_ms = None
+
+    def reject(self, reason):
+        self.resets[reason] += 1
+        self.samples.clear()
+
+    def report(self, now):
+        age = None if self.last_stamp is None else round(1000*(now-self.last_stamp), 2)
+        return dict(window=len(self.samples), resets=dict(self.resets),
+                    last_delay_ms=self.last_delay_ms, last_age_ms=age)
 
     def add(self, stamp, received):
-        if self.samples and not 0 < stamp - self.samples[-1] <= .125:
-            self.samples.clear()
+        self.last_stamp = stamp
+        self.last_delay_ms = round(1000*(received-stamp), 2)
+        if self.samples:
+            dt = stamp - self.samples[-1]
+            if not 0 < dt <= .125:
+                self.reject('gap' if dt > .125 else 'duplicate' if dt == 0 else 'backwards')
         if -.01 <= received - stamp <= .125:
             self.samples.append(stamp)
         else:
-            self.samples.clear()
+            self.reject('future' if received < stamp else 'stale')
 
     def ready(self, now):
         return len(self.samples) == 20 and -.01 <= now - self.samples[-1] <= .125
@@ -67,14 +82,14 @@ def probe(node, startup, timeout=18.):
         if msg.header.frame_id == 'odom' and math.isfinite(p.x) and math.isfinite(p.y):
             odom.add(seconds(msg.header.stamp), now())
         else:
-            odom.samples.clear()
+            odom.reject('invalid')
 
     def on_scan(msg):
         if msg.header.frame_id == 'base_footprint' and any(
                 msg.range_min <= r <= msg.range_max for r in msg.ranges):
             scan.add(seconds(msg.header.stamp), now())
         else:
-            scan.samples.clear()
+            scan.reject('invalid')
 
     node.create_subscription(Odometry, '/odometry', on_odom, qos_profile_sensor_data)
     node.create_subscription(LaserScan, '/obstacle_scan', on_scan, qos_profile_sensor_data)
@@ -90,6 +105,7 @@ def probe(node, startup, timeout=18.):
     pending, success = {}, {}
     deadline = time.monotonic()+timeout
     report = {}
+    last_tf = None
     while time.monotonic() < deadline:
         rclpy.spin_once(node, timeout_sec=.05)
         tick = time.monotonic()
@@ -119,10 +135,12 @@ def probe(node, startup, timeout=18.):
         try:
             pose = buf.lookup_transform('map', 'front_mid360', Time())
             joint = buf.lookup_transform('base_footprint', 'gimbal_yaw', Time())
-        except TransformException:
+        except TransformException as error:
+            last_tf = dict(error=str(error))
             continue
         age = now()-seconds(pose.header.stamp)
         joint_age = now()-seconds(joint.header.stamp)
+        last_tf = dict(tf_ms=round(age*1000, 2), joint_ms=round(joint_age*1000, 2))
         if not (-.01 <= age <= .125 and -.01 <= joint_age <= .1):
             continue
         names = [p.node_name for p in node.get_publishers_info_by_topic('/cmd_vel')]
@@ -133,8 +151,13 @@ def probe(node, startup, timeout=18.):
             return dict(ok=True, **report)
         if startup:
             break
-    return dict(ok=False, map_ready=bool(grid), odom_ready=odom.ready(now()),
-                scan_ready=scan.ready(now()), missing_services=sorted(services.keys()-success.keys()),
+    when = now()
+    sources = {topic: sorted(p.node_name for p in node.get_publishers_info_by_topic(topic))
+               for topic in ('/odometry', '/obstacle_scan', '/registered_scan')}
+    return dict(ok=False, map_ready=bool(grid), odom_ready=odom.ready(when),
+                scan_ready=scan.ready(when), missing_services=sorted(services.keys()-success.keys()),
+                stale_services=sorted(k for k, t in success.items() if time.monotonic()-t > 3.),
+                odom=odom.report(when), scan=scan.report(when), publishers=sources, last_tf=last_tf,
                 **report)
 
 

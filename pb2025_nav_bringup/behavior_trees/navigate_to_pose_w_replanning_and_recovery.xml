@@ -16,11 +16,14 @@
           </RecoveryNode>
         </RateController>
         <RecoveryNode name="FollowPath"
-                      number_of_retries="10">
+                      number_of_retries="1">
           <FollowPath path="{path}"
                       controller_id="FollowPath"/>
-          <ClearEntireCostmap name="ClearLocalCostmap-Context"
-                              service_name="local_costmap/clear_entirely_local_costmap"/>
+          <!-- If the controller stalls (for example inside a costmap
+               inflation zone), escape toward free space first, then replan
+               to the goal instead of repeatedly clearing the costmap. -->
+          <BackUp backup_dist="1.0"
+                  backup_speed="1.0"/>
         </RecoveryNode>
       </PipelineSequence>
       <ReactiveFallback name="RecoveryFallback">

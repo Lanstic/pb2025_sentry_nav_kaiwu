@@ -71,6 +71,14 @@ def yaw_of(q):
     return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
+def _param(self, name):
+    cache = getattr(self, '_param_cache', None)
+    if cache is not None and name in cache:
+        return cache[name]
+    # Unit tests exercise the methods with a lightweight stub node.
+    return self.get_parameter(name).value
+
+
 class ChassisDrive(Node):
     def __init__(self):
         super().__init__('chassis_drive')
@@ -137,25 +145,53 @@ class ChassisDrive(Node):
         self.spin_t = None          # 本轮 moving/still 起始时间
         self.wz_spin = 0.0          # 斜率限制后的自转输出
         self.tick_t = None
-
-        self.buf = tf2_ros.Buffer()
-        self.listener = tf2_ros.TransformListener(self.buf, self)
-        self.create_timer(0.02, self.update_yaw)
+        self._joint_idx = None
+        # Cache launch-fixed parameters: tick() runs at 50 Hz and on_joint at
+        # telemetry rate; repeated get_parameter() locks are measurable CPU.
+        p = self.get_parameter
+        self._param_cache = {
+            'mode': str(p('mode').value),
+            'kp_heading': float(p('kp_heading').value),
+            'max_wz': float(p('max_wz').value),
+            'spin_rate': float(p('spin_rate').value),
+            'spin_when_moving_only': bool(p('spin_when_moving_only').value),
+            'spin_move_threshold': float(p('spin_move_threshold').value),
+            'spin_start_delay': float(p('spin_start_delay').value),
+            'spin_stop_delay': float(p('spin_stop_delay').value),
+            'spin_slew_rate': float(p('spin_slew_rate').value),
+            'heading_deadband': float(p('heading_deadband').value),
+            'max_total_wz': float(p('max_total_wz').value),
+            'max_linear_speed': float(p('max_linear_speed').value),
+            'linear_command_scale': float(p('linear_command_scale').value),
+            'input_timeout': float(p('input_timeout').value),
+            'world_hold': bool(p('world_hold').value),
+            'lookahead': float(p('lookahead').value),
+            'map_frame': str(p('map_frame').value),
+            'base_frame': str(p('base_frame').value),
+            'use_joint_yaw': bool(p('use_joint_yaw').value),
+        }
+        self.buf = None
+        self.listener = None
+        if not self._param_cache['use_joint_yaw'] or self._param_cache['mode'] == 'heading':
+            self.buf = tf2_ros.Buffer()
+            self.listener = tf2_ros.TransformListener(self.buf, self)
+            if not self._param_cache['use_joint_yaw']:
+                self.create_timer(0.02, self.update_yaw)
         from sensor_msgs.msg import JointState
         self.create_subscription(
-            JointState, self.get_parameter('joint_topic').value, self.on_joint, 50)
+            JointState, p('joint_topic').value, self.on_joint, 50)
 
         q = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(
-            Odometry, self.get_parameter('odom_topic').value, self.on_odom, q)
+            Odometry, p('odom_topic').value, self.on_odom, q)
         self.create_subscription(
-            Twist, self.get_parameter('input_cmd_topic').value, self.on_cmd, q)
+            Twist, p('input_cmd_topic').value, self.on_cmd, q)
         self.create_subscription(
-            Path, self.get_parameter('path_topic').value, self.on_path, 10)
+            Path, p('path_topic').value, self.on_path, 10)
         self.pub = self.create_publisher(
-            Twist, self.get_parameter('output_cmd_topic').value, 20)
+            Twist, p('output_cmd_topic').value, 20)
         self.create_timer(0.02, self.tick)
-        self.get_logger().info('chassis_drive 启动（mode=%s）' % self.get_parameter('mode').value)
+        self.get_logger().info('chassis_drive 启动（mode=%s）' % self._param_cache['mode'])
 
     def on_cmd(self, msg):
         self.cmd = msg
@@ -179,38 +215,47 @@ class ChassisDrive(Node):
         self.odom_rx_t = self._mono()
 
     def on_joint(self, msg):
-        names = list(msg.name)
-        if ('gimbal_yaw_joint' in names and 'gimbal_yaw_odom_joint' in names):
-            ins = msg.position[names.index('gimbal_yaw_joint')]
-            rel = msg.position[names.index('gimbal_yaw_odom_joint')]
-            if math.isfinite(ins) and math.isfinite(rel):
-                stamp = msg.header.stamp
-                self.joint_stamp_ns = int(stamp.sec) * 1000000000 + int(stamp.nanosec)
-                self.joint_rx_t = self._mono()
-            else:
+        idx = getattr(self, '_joint_idx', None)
+        if idx is None:
+            try:
+                idx = (msg.name.index('gimbal_yaw_joint'),
+                       msg.name.index('gimbal_yaw_odom_joint'))
+            except (AttributeError, ValueError):
                 self.joint_rx_t = self.joint_stamp_ns = None
+                return
+            self._joint_idx = idx
+        try:
+            ins = msg.position[idx[0]]
+            rel = msg.position[idx[1]]
+        except (IndexError, TypeError):
+            self._joint_idx = None
+            self.joint_rx_t = self.joint_stamp_ns = None
+            return
+        valid = math.isfinite(ins) and math.isfinite(rel)
+        if valid:
+            stamp = msg.header.stamp
+            self.joint_stamp_ns = int(stamp.sec) * 1000000000 + int(stamp.nanosec)
+            mono = getattr(self, '_mono', time.monotonic)
+            self.joint_rx_t = mono()
         else:
             self.joint_rx_t = self.joint_stamp_ns = None
-        if not bool(self.get_parameter('use_joint_yaw').value):
+        if not bool(_param(self, 'use_joint_yaw')) or not valid:
             return
-        if ('gimbal_yaw_joint' in names and 'gimbal_yaw_odom_joint' in names
-                and math.isfinite(ins) and math.isfinite(rel)):
-            self.yaw_now = wrap(ins - rel)
-            self.joint_rel = float(rel)
-            self.yaw_from_joint = True
+        self.yaw_now = wrap(ins - rel)
+        self.joint_rel = float(rel)
+        self.yaw_from_joint = True
 
     def update_yaw(self):
-        if self.yaw_from_joint:
+        if self.yaw_from_joint or self.buf is None:
             return
         try:
             t = self.buf.lookup_transform(
-                self.get_parameter('map_frame').value,
-                self.get_parameter('base_frame').value, rclpy.time.Time())
+                _param(self, 'map_frame'), _param(self, 'base_frame'), rclpy.time.Time())
             self.yaw_now = yaw_of(t.transform.rotation)
         except Exception:
             try:
                 t = self.buf.lookup_transform('odom',
-                    self.get_parameter('base_frame').value, rclpy.time.Time())
+                    _param(self, 'base_frame'), rclpy.time.Time())
                 self.yaw_now = yaw_of(t.transform.rotation)
             except Exception:
                 pass
@@ -225,7 +270,7 @@ class ChassisDrive(Node):
         if len(pts) < 2:
             return None
         i = min(range(len(pts)), key=lambda k: (pts[k][0] - px) ** 2 + (pts[k][1] - py) ** 2)
-        la = float(self.get_parameter('lookahead').value)
+        la = float(_param(self, 'lookahead'))
         j, acc = i, 0.0
         while j + 1 < len(pts) and acc < la:
             acc += math.dist(pts[j], pts[j + 1])
@@ -242,8 +287,7 @@ class ChassisDrive(Node):
             return 0.0
         try:
             t = self.buf.lookup_transform(
-                self.get_parameter('map_frame').value,
-                self.get_parameter('base_frame').value, rclpy.time.Time())
+                _param(self, 'map_frame'), _param(self, 'base_frame'), rclpy.time.Time())
         except Exception:
             return 0.0
         p = t.transform.translation
@@ -252,10 +296,10 @@ class ChassisDrive(Node):
             return 0.0
         yaw = yaw_of(t.transform.rotation)
         err = wrap(theta - yaw)
-        if abs(err) < float(self.get_parameter('heading_deadband').value):
+        if abs(err) < float(_param(self, 'heading_deadband')):
             return 0.0
-        limit = float(self.get_parameter('max_wz').value)
-        return max(-limit, min(limit, float(self.get_parameter('kp_heading').value) * err))
+        limit = float(_param(self, 'max_wz'))
+        return max(-limit, min(limit, float(_param(self, 'kp_heading')) * err))
 
     def tick(self):
         out = Twist()
@@ -266,7 +310,7 @@ class ChassisDrive(Node):
         # 2) 有限性/幅值校验，异常按 0
         age = ((self.get_clock().now() - self.cmd_t).nanoseconds * 1e-9
                if self.cmd_t is not None else -1.)
-        if not 0. <= age <= float(self.get_parameter('input_timeout').value):
+        if not 0. <= age <= float(_param(self, 'input_timeout')):
             # A timeout or clock rollback overrides the spin latch and heading loop.
             self.spin_latch = False
             self.tick_t = self.spin_t = None
@@ -294,7 +338,7 @@ class ChassisDrive(Node):
         wz_in = float(self.cmd.angular.z)
         # 只对已转换到世界系的缓存指令执行逆旋转。
         # 上游输入已在底盘系，关闭保持或缺少配对航向时直接使用原向量。
-        if (bool(self.get_parameter('world_hold').value)
+        if (bool(_param(self, 'world_hold'))
                 and self.cmd_world is not None and self.yaw_now is not None):
             wx, wy = self.cmd_world
             c, s_ = math.cos(self.yaw_now), math.sin(self.yaw_now)
@@ -320,7 +364,7 @@ class ChassisDrive(Node):
         else:
             self.bad_input_logged = False
 
-        mode = str(self.get_parameter('mode').value)
+        mode = str(_param(self, 'mode'))
         wz = 0.0
         if mode == 'heading':
             wz = self.heading_wz()
@@ -332,15 +376,15 @@ class ChassisDrive(Node):
             dt = 0.02 if self.tick_t is None else min(max(now_t - self.tick_t, 0.0), 0.1)
             self.tick_t = now_t
             moving = math.hypot(out.linear.x, out.linear.y) > float(
-                self.get_parameter('spin_move_threshold').value)
-            if not bool(self.get_parameter('spin_when_moving_only').value):
+                _param(self, 'spin_move_threshold'))
+            if not bool(_param(self, 'spin_when_moving_only')):
                 self.spin_latch = True
             else:
                 if moving:
                     if self.spin_t is None or not self.spin_latch:
                         if self.spin_t is None:
                             self.spin_t = now_t
-                        if now_t - self.spin_t >= float(self.get_parameter('spin_start_delay').value):
+                        if now_t - self.spin_t >= float(_param(self, 'spin_start_delay')):
                             self.spin_latch = True
                             self.spin_t = now_t
                             self.get_logger().info('spin latch ON')
@@ -348,20 +392,20 @@ class ChassisDrive(Node):
                     if self.spin_latch:
                         if self.spin_t is None:
                             self.spin_t = now_t
-                        if now_t - self.spin_t >= float(self.get_parameter('spin_stop_delay').value):
+                        if now_t - self.spin_t >= float(_param(self, 'spin_stop_delay')):
                             self.spin_latch = False
                             self.spin_t = now_t
                             self.get_logger().info('spin latch OFF')
                     else:
                         self.spin_t = None
-            target = float(self.get_parameter('spin_rate').value) if self.spin_latch else 0.0
-            slew = float(self.get_parameter('spin_slew_rate').value) * dt
+            target = float(_param(self, 'spin_rate')) if self.spin_latch else 0.0
+            slew = float(_param(self, 'spin_slew_rate')) * dt
             self.wz_spin += max(-slew, min(slew, target - self.wz_spin))
             wz = self.wz_spin
 
         total = wz_in + wz
         # 总输出硬限幅（自转 + 导航叠加后也不允许超过 max_total_wz）
-        lim = float(self.get_parameter('max_total_wz').value)
+        lim = float(_param(self, 'max_total_wz'))
         if not math.isfinite(total):
             total = 0.0
         total = max(-lim, min(lim, total))
@@ -369,8 +413,8 @@ class ChassisDrive(Node):
         # 线速度合成硬限幅
         out.linear.x, out.linear.y = limit_xy(
             out.linear.x, out.linear.y,
-            float(self.get_parameter('max_linear_speed').value),
-            float(self.get_parameter('linear_command_scale').value))
+            float(_param(self, 'max_linear_speed')),
+            float(_param(self, 'linear_command_scale')))
         out.angular.z = total
         self.pub.publish(out)
 

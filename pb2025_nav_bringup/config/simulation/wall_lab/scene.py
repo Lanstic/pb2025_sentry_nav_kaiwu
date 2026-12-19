@@ -32,10 +32,14 @@ class World:
     def __init__(self, name, file, dynamic=None):
         self.name = name
         self.dynamic = dynamic
-        if name == 'open':
+        if name in ('open', 'open_trap'):
             self.boxes = [(-6., -4., -5.9, 8.), (6., -4., 6.1, 8.),
                           (-6., -4., 6., -3.9), (-6., 8., 6., 8.1)]
             self.low_boxes = []
+            if name == 'open_trap':
+                # Static obstacle close to the start so the robot begins in
+                # its costmap inflation zone without physical contact.
+                self.boxes.append((-1.20, -0.30, -0.60, 0.30))
             # Use the west (-X) sector visible in the archived static bag.
             self.path = line((0, 0), (-4.5, 0))
         else:

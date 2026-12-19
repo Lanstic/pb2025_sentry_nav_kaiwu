@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import math
 
 import numpy as np
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, maximum_filter
 
 LEVELS = (0.0, 0.15, 0.30, 0.50, 0.80, 1.20, 1.60, 2.00)
 POLICY_BINS = {
@@ -39,6 +39,48 @@ def policy_state_key(feature):
                         ('speed', POLICY_BINS['speed']),
                         ('obstacle_lateral', POLICY_BINS['obstacle_lateral']),
                     ))
+
+
+def terrain_obstacle_points(x, y, z, intensity, min_height=0.10, max_height=2.0):
+    """Keep points encoding height above local ground from terrain_analysis.
+
+    terrain_map intensity is height above the locally estimated ground (m).
+    Floor residuals are close to zero; Nav2's IntensityVoxelLayer likewise
+    ignores points below min_obstacle_intensity (0.1 m).
+    """
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    intensity = np.asarray(intensity, dtype=float)
+    if x.shape != y.shape or x.shape != intensity.shape:
+        return np.empty((0, 2), dtype=float)
+    ok = (np.isfinite(x) & np.isfinite(y) & np.isfinite(intensity)
+          & (intensity >= float(min_height))
+          & (intensity <= float(max_height)))
+    return np.column_stack((x[ok], y[ok]))
+
+
+def pointcloud_xy_intensity(msg):
+    """Decode x/y/intensity columns from a PointCloud2 message."""
+    if (not getattr(msg, 'fields', None) or int(msg.point_step) < 16 or
+            int(msg.width) * int(msg.height) <= 0):
+        return None
+    fields = {f.name: f for f in msg.fields}
+    needed = ('x', 'y', 'z', 'intensity')
+    if not all(name in fields for name in needed):
+        return None
+    if any(int(fields[name].offset) < 0 or
+           int(fields[name].offset) + 4 > int(msg.point_step) or
+           getattr(fields[name], 'datatype', 7) != 7 for name in needed):
+        return None
+    raw = np.frombuffer(msg.data, dtype=np.uint8)
+    if raw.size == 0 or raw.size % int(msg.point_step):
+        return None
+    arr = raw.reshape(-1, int(msg.point_step))
+    cols = {}
+    for name in needed:
+        offset = int(fields[name].offset)
+        cols[name] = arr[:, offset:offset + 4].copy().view(np.float32).ravel()
+    return cols['x'], cols['y'], cols['z'], cols['intensity']
 
 
 def quantize_level(speed, levels=LEVELS):
@@ -121,17 +163,32 @@ class SpeedLimiterCore:
                 'caps': {},
             }
 
+        # During recovery the behavior server already plans a collision-free
+        # free-space escape (inflation exit). The forward path corridor can
+        # still point through the blocking obstacle, so applying its hard stop
+        # here would zero the escape command and deadlock recovery.
         caps = {
             'clearance': self._clearance_cap(float(feature.clearance)),
-            'obstacle': self._obstacle_cap(float(feature.obstacle_distance)),
+            'obstacle': (float('inf') if feature.recovery else
+                         self._obstacle_cap(float(feature.obstacle_distance))),
             'curve': self._curve_cap(float(feature.curvature)),
             'recovery': self.recovery_level if feature.recovery else float(self.levels[-1]),
         }
         cap = min(caps.values())
+        rule_level = quantize_level(cap, self.levels)
+        policy_used = False
+        zero_fallback = False
         if policy_level is not None:
             level = quantize_level(float(policy_level) + 1e-9, self.levels)
+            if level <= 0.0 and rule_level > 0.0:
+                # A sparse tabular policy can select level 0 for an open
+                # state; keep the rule safety envelope as a deadlock fallback.
+                level = rule_level
+                zero_fallback = True
+            else:
+                policy_used = True
         else:
-            level = quantize_level(cap, self.levels)
+            level = rule_level
 
         if not self._initialized:
             self._initialized = True
@@ -163,7 +220,9 @@ class SpeedLimiterCore:
         # slow-variable caps (clearance/curvature) use the slew-limited value.
         hard_limit = min(caps['obstacle'], caps['recovery'])
         self.output_limit = min(self.output_limit, hard_limit)
-        reason = 'policy' if policy_level is not None else min(caps, key=caps.get)
+        reason = ('policy' if policy_used else
+                  'policy_zero_fallback' if zero_fallback else
+                  min(caps, key=caps.get))
         return {
             'selected_level': self.target_level,
             'target_speed': target,
@@ -233,18 +292,18 @@ def corridor_obstacle_from_points(points_xy, robot_xy, tangent_xy,
     if norm <= 1e-9:
         return float('inf')
     tx, ty = tx / norm, ty / norm
+    pts = np.asarray(points_xy, dtype=float)
+    if pts.ndim != 2 or pts.shape[0] == 0:
+        return float('inf')
     rx, ry = float(robot_xy[0]), float(robot_xy[1])
-    best = float('inf')
-    for px, py in points_xy:
-        dx, dy = float(px) - rx, float(py) - ry
-        forward = dx * tx + dy * ty
-        if forward <= 1e-6:
-            continue
-        lateral = abs(-dx * ty + dy * tx)
-        if lateral > corridor_half_width:
-            continue
-        best = min(best, math.hypot(dx, dy))
-    return best
+    dx = pts[:, 0] - rx
+    dy = pts[:, 1] - ry
+    forward = dx * tx + dy * ty
+    lateral = np.abs(-dx * ty + dy * tx)
+    mask = (forward > 1e-6) & (lateral <= float(corridor_half_width))
+    if not mask.any():
+        return float('inf')
+    return float(np.hypot(dx[mask], dy[mask]).min())
 
 
 def _rotate_xy_by_quat(x, y, q):
@@ -259,6 +318,63 @@ def _rotate_xy_by_quat(x, y, q):
     )
 
 
+def path_corridor_obstacle(points_xy, robot_xy, path_xy,
+                           corridor_half_width=0.55, max_distance=3.0):
+    """Nearest obstacle ahead within a corridor around the planned path.
+
+    Unlike a straight corridor along the current tangent, this follows the
+    planned polyline, so once the planner bends the path around an obstacle
+    the obstacle falls outside the corridor and no longer deadlocks motion.
+    """
+    pts = np.asarray(points_xy, dtype=float)
+    path = np.asarray(path_xy, dtype=float)
+    if pts.ndim != 2 or len(pts) == 0 or len(path) < 2:
+        return float('inf')
+    if path.ndim != 2 or path.shape[1] < 2:
+        return float('inf')
+    rx, ry = float(robot_xy[0]), float(robot_xy[1])
+    near = np.hypot(pts[:, 0] - rx, pts[:, 1] - ry) <= float(max_distance) + float(corridor_half_width)
+    if not near.any():
+        return float('inf')
+    pts = pts[near]
+    dist_robot = np.hypot(pts[:, 0] - rx, pts[:, 1] - ry)
+    max_d = float(max_distance)
+    half = float(corridor_half_width)
+    segments = np.diff(path[:, :2], axis=0)
+    seg_len = np.hypot(segments[:, 0], segments[:, 1])
+    valid = seg_len > 1e-6
+    if not valid.any():
+        return float('inf')
+    cum_end = np.cumsum(np.where(valid, seg_len, 0.0))
+    seg_start = np.r_[0.0, cum_end[:-1]]
+    sel = valid & (seg_start < max_d)
+    if not sel.any():
+        return float('inf')
+    starts = path[:-1][sel][:, :2]
+    segs = segments[sel]
+    lengths = seg_len[sel]
+    cum = seg_start[sel]
+    inv_len2 = 1.0 / (lengths * lengths)
+    best = float('inf')
+    # Bound the pairwise array size when the terrain cloud is unexpectedly dense.
+    for start in range(0, len(pts), 512):
+        chunk = pts[start:start + 512]
+        rel_x = chunk[:, None, 0] - starts[None, :, 0]
+        rel_y = chunk[:, None, 1] - starts[None, :, 1]
+        dot = rel_x * segs[None, :, 0] + rel_y * segs[None, :, 1]
+        t = np.clip(dot * inv_len2[None, :], 0.0, 1.0)
+        proj_x = starts[None, :, 0] + t * segs[None, :, 0]
+        proj_y = starts[None, :, 1] + t * segs[None, :, 1]
+        lateral = np.hypot(chunk[:, None, 0] - proj_x,
+                           chunk[:, None, 1] - proj_y)
+        s = cum[None, :] + t * lengths[None, :]
+        mask = (s > 1e-6) & (s <= max_d) & (lateral <= half)
+        if mask.any():
+            eligible = mask.any(axis=1)
+            best = min(best, float(dist_robot[start:start + len(chunk)][eligible].min()))
+    return best
+
+
 def lateral_obstacle_from_points(points_xy, robot_xy, tangent_xy,
                                  max_forward=3.0):
     """Nearest lateral offset of dynamic obstacles in the forward half-plane."""
@@ -267,16 +383,18 @@ def lateral_obstacle_from_points(points_xy, robot_xy, tangent_xy,
     if norm <= 1e-9:
         return float('inf')
     tx, ty = tx / norm, ty / norm
+    pts = np.asarray(points_xy, dtype=float)
+    if pts.ndim != 2 or pts.shape[0] == 0:
+        return float('inf')
     rx, ry = float(robot_xy[0]), float(robot_xy[1])
-    best = float('inf')
-    for px, py in points_xy:
-        dx, dy = float(px) - rx, float(py) - ry
-        forward = dx * tx + dy * ty
-        if forward <= 1e-6 or forward > float(max_forward):
-            continue
-        lateral = abs(-dx * ty + dy * tx)
-        best = min(best, lateral)
-    return best
+    dx = pts[:, 0] - rx
+    dy = pts[:, 1] - ry
+    forward = dx * tx + dy * ty
+    lateral = np.abs(-dx * ty + dy * tx)
+    mask = (forward > 1e-6) & (forward <= float(max_forward))
+    if not mask.any():
+        return float('inf')
+    return float(lateral[mask].min())
 
 
 def path_curvature(path_xy, distance_ahead=1.2, spacing=0.20):
@@ -325,7 +443,8 @@ def start_ros_node():
     from rclpy.qos import (
         DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
     from rclpy.time import Time
-    from sensor_msgs.msg import LaserScan
+    from sensor_msgs.msg import PointCloud2
+    from std_msgs.msg import Bool
     from tf2_ros import Buffer, TransformListener
     try:
         from nav2_msgs.action._navigate_to_pose import NavigateToPose_FeedbackMessage
@@ -350,13 +469,19 @@ def start_ros_node():
             self.declare_parameter('accel_rate', 1.0)
             self.declare_parameter('decel_rate', 2.0)
             self.declare_parameter('corridor_half_width', 0.55)
+            self.declare_parameter('obstacle_corridor_half_width', 0.30)
             self.declare_parameter('lookahead', 1.2)
+            self.declare_parameter('obstacle_cloud_topic', '/terrain_map')
+            self.declare_parameter('min_obstacle_height', 0.10)
+            self.declare_parameter('max_obstacle_height', 2.0)
             self.declare_parameter('map_timeout', 2.0)
-            self.declare_parameter('scan_timeout', 0.35)
+            self.declare_parameter('terrain_timeout', 0.75)
             self.declare_parameter('odom_timeout', 0.35)
             self.declare_parameter('cmd_timeout', 0.35)
             self.declare_parameter('recovery_hold_s', 1.5)
             self.declare_parameter('feedback_topic', '/navigate_to_pose/_action/feedback')
+            self.declare_parameter('controller_escape_topic', '/inflation_escape_active')
+            self.declare_parameter('controller_escape_hold_s', 0.3)
             self.declare_parameter('policy_file', '')
             self.declare_parameter('log_period', 0.5)
 
@@ -377,9 +502,13 @@ def start_ros_node():
                 decel_rate=p('decel_rate').value)
             self.levels = levels
             self.corridor_half_width = float(p('corridor_half_width').value)
+            self.obstacle_corridor_half_width = float(
+                p('obstacle_corridor_half_width').value)
             self.lookahead = float(p('lookahead').value)
+            self.min_obstacle_height = float(p('min_obstacle_height').value)
+            self.max_obstacle_height = float(p('max_obstacle_height').value)
             self.map_timeout = float(p('map_timeout').value)
-            self.scan_timeout = float(p('scan_timeout').value)
+            self.terrain_timeout = float(p('terrain_timeout').value)
             self.odom_timeout = float(p('odom_timeout').value)
             self.cmd_timeout = float(p('cmd_timeout').value)
             self.recovery_hold_s = float(p('recovery_hold_s').value)
@@ -387,8 +516,8 @@ def start_ros_node():
 
             self.cmd = None
             self.cmd_t = None
-            self.scan = None
-            self.scan_t = None
+            self.obstacle_cloud = None
+            self.obstacle_cloud_t = None
             self.odom = None
             self.odom_t = None
             self.path = None
@@ -397,8 +526,12 @@ def start_ros_node():
             self.map_t = None
             self.clearance_grid = None
             self.static_blocked = None
+            self.static_blocked_dilated = None
             self.map_dirty = False
             self.recovery_until = 0.0
+            self.controller_escape_until = 0.0
+            self.controller_escape_hold_s = float(
+                p('controller_escape_hold_s').value)
             self.last_recoveries = 0
             self.last_log = 0.0
             self.policy = {}
@@ -415,8 +548,10 @@ def start_ros_node():
                                  reliability=ReliabilityPolicy.RELIABLE)
             self.create_subscription(Twist, p('input_topic').value,
                                      self.on_cmd, 10)
-            self.create_subscription(LaserScan, '/obstacle_scan',
-                                     self.on_scan, qos_profile_sensor_data)
+            terrain_qos = QoSProfile(depth=5,
+                                     reliability=ReliabilityPolicy.RELIABLE)
+            self.create_subscription(PointCloud2, p('obstacle_cloud_topic').value,
+                                     self.on_obstacle_cloud, terrain_qos)
             self.create_subscription(OccupancyGrid, '/map', self.on_map, map_qos)
             self.create_subscription(NavPath, '/plan', self.on_path, 10)
             self.create_subscription(Odometry, '/odometry', self.on_odom,
@@ -425,6 +560,9 @@ def start_ros_node():
                 self.create_subscription(
                     NavigateToPose_FeedbackMessage,
                     p('feedback_topic').value, self.on_feedback, 10)
+            self.create_subscription(
+                Bool, p('controller_escape_topic').value,
+                self.on_controller_escape, 10)
             self.pub = self.create_publisher(Twist, p('output_topic').value, 10)
             self.tf_buffer = Buffer()
             self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -434,9 +572,9 @@ def start_ros_node():
             self.cmd = msg
             self.cmd_t = time.monotonic()
 
-        def on_scan(self, msg):
-            self.scan = msg
-            self.scan_t = time.monotonic()
+        def on_obstacle_cloud(self, msg):
+            self.obstacle_cloud = msg
+            self.obstacle_cloud_t = time.monotonic()
 
         def on_odom(self, msg):
             self.odom = msg
@@ -457,6 +595,13 @@ def start_ros_node():
                 self.recovery_until = time.monotonic() + self.recovery_hold_s
             self.last_recoveries = count
 
+        def on_controller_escape(self, msg):
+            if bool(msg.data):
+                self.controller_escape_until = (
+                    time.monotonic() + self.controller_escape_hold_s)
+            else:
+                self.controller_escape_until = 0.0
+
         def _map_ready(self):
             if self.map_dirty and self.map_msg is not None:
                 info = self.map_msg.info
@@ -464,6 +609,8 @@ def start_ros_node():
                     info.height, info.width)
                 self.clearance_grid = build_clearance_grid(occupancy, info.resolution)
                 self.static_blocked = occupancy >= 50
+                self.static_blocked_dilated = maximum_filter(
+                    self.static_blocked, size=5, mode='constant', cval=False)
                 self.map_dirty = False
 
         def _robot_pose_map(self):
@@ -483,54 +630,70 @@ def start_ros_node():
             bx, by = _rotate_xy_by_quat(tangent_map[0], tangent_map[1], q)
             return math.atan2(by, bx)
 
-        def _map_scan_obstacle(self, robot_xy, tangent_map):
-            if self.scan is None or self.static_blocked is None:
+        def _map_cloud_obstacle(self, robot_xy, tangent_map, path_obstacle=None):
+            if (self.obstacle_cloud is None or self.map_msg is None or
+                    self.static_blocked_dilated is None):
+                return float('inf'), float('inf')
+            decoded = pointcloud_xy_intensity(self.obstacle_cloud)
+            if decoded is None:
+                return float('inf'), float('inf')
+            x, y, z, intensity = decoded
+            points_xy = terrain_obstacle_points(
+                x, y, z, intensity, self.min_obstacle_height,
+                self.max_obstacle_height)
+            if len(points_xy) == 0:
                 return float('inf'), float('inf')
             try:
                 tf = self.tf_buffer.lookup_transform(
-                    'map', self.scan.header.frame_id, Time())
+                    'map', self.obstacle_cloud.header.frame_id, Time())
             except Exception:
                 return float('inf'), float('inf')
-            rot = tf.transform.rotation
+            q = tf.transform.rotation
+            qx, qy, qz, qw = q.x, q.y, q.z, q.w
+            vx, vy = points_xy[:, 0], points_xy[:, 1]
+            tx = 2.0 * (qy * 0.0 - qz * vy)
+            ty = 2.0 * (qz * vx - qx * 0.0)
+            tz = 2.0 * (qx * vy - qy * vx)
+            rx = vx + qw * tx + (qy * tz - qz * ty)
+            ry = vy + qw * ty + (qz * tx - qx * tz)
             origin = tf.transform.translation
+            mx = rx + origin.x
+            my = ry + origin.y
             info = self.map_msg.info
             res = info.resolution
             ox, oy = info.origin.position.x, info.origin.position.y
-            blocked = self.static_blocked
-            height, width = blocked.shape
-            points = []
-            angle = float(self.scan.angle_min)
-            inc = float(self.scan.angle_increment)
-            for index, distance in enumerate(self.scan.ranges):
-                if math.isfinite(distance) and distance > 0.0:
-                    bx = distance * math.cos(angle + index * inc)
-                    by = distance * math.sin(angle + index * inc)
-                    rx, ry = _rotate_xy_by_quat(bx, by, rot)
-                    mx, my = rx + origin.x, ry + origin.y
-                    col = int(math.floor((mx - ox) / res))
-                    row = int(math.floor((my - oy) / res))
-                    if not (0 <= row < height and 0 <= col < width):
-                        continue
-                    # Ignore returns on the prebuilt static map (walls and
-                    # known prior obstacles); they are handled by planning and
-                    # static clearance, leaving live obstacles for this layer.
-                    r0, r1 = max(0, row - 2), min(height, row + 3)
-                    c0, c1 = max(0, col - 2), min(width, col + 3)
-                    if blocked[r0:r1, c0:c1].any():
-                        continue
-                    points.append((mx, my))
+            height, width = self.static_blocked_dilated.shape
+            cols = np.floor((mx - ox) / res).astype(int)
+            rows = np.floor((my - oy) / res).astype(int)
+            inb = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
+            if not inb.any():
+                return float('inf'), float('inf')
+            idx = np.flatnonzero(inb)
+            # Ignore points on the prebuilt static map (walls and known prior
+            # obstacles); they are handled by planning and static clearance.
+            blocked = self.static_blocked_dilated[rows[idx], cols[idx]]
+            idx = idx[~blocked]
+            if len(idx) == 0:
+                return float('inf'), float('inf')
+            points = np.column_stack((mx[idx], my[idx]))
             if tangent_map is None:
-                tx, ty = _rotate_xy_by_quat(1.0, 0.0, tf.transform.rotation)
+                tx, ty = _rotate_xy_by_quat(1.0, 0.0, q)
                 tangent_map = (tx, ty)
-            distance = corridor_obstacle_from_points(
-                points, robot_xy, tangent_map, self.corridor_half_width)
+            if path_obstacle is not None and len(path_obstacle) >= 2:
+                distance = path_corridor_obstacle(
+                    points, robot_xy, path_obstacle,
+                    self.obstacle_corridor_half_width, max_distance=3.0)
+            else:
+                distance = corridor_obstacle_from_points(
+                    points, robot_xy, tangent_map,
+                    self.obstacle_corridor_half_width)
             lateral = lateral_obstacle_from_points(
                 points, robot_xy, tangent_map, max_forward=3.0)
             return distance, lateral
 
         def _path_window(self, robot_xy):
             if self.path is None or len(self.path.poses) < 2:
-                return [], 0.0, None, 99.0
+                return [], 0.0, None, 99.0, None
             pts = np.asarray([[p.pose.position.x, p.pose.position.y]
                               for p in self.path.poses], dtype=float)
             dist = np.hypot(pts[:, 0] - robot_xy[0], pts[:, 1] - robot_xy[1])
@@ -543,6 +706,15 @@ def start_ros_node():
                 total += step
                 if total >= self.lookahead:
                     break
+            obstacle_path = ahead
+            if total < 3.0:
+                obstacle_path = list(ahead)
+                for j in range(len(ahead) + idx, len(pts)):
+                    step = float(np.linalg.norm(pts[j] - pts[j - 1]))
+                    obstacle_path.append(pts[j])
+                    total += step
+                    if total >= 3.0:
+                        break
             remaining = float(np.linalg.norm(pts[idx] - np.asarray(robot_xy)))
             if idx + 1 < len(pts):
                 remaining += float(np.linalg.norm(
@@ -554,7 +726,7 @@ def start_ros_node():
                 n = float(np.linalg.norm(d))
                 if n > 1e-6:
                     tangent = (float(d[0] / n), float(d[1] / n))
-            return ahead, kappa, tangent, remaining
+            return ahead, kappa, tangent, remaining, obstacle_path
 
         def on_timer(self):
             now = time.monotonic()
@@ -565,25 +737,25 @@ def start_ros_node():
             # durability; map availability is not a periodic freshness gate.
             map_fresh = (self.map_msg is not None and
                          self.clearance_grid is not None)
-            scan_fresh = (self.scan is not None and
-                          now - self.scan_t <= self.scan_timeout)
+            cloud_fresh = (self.obstacle_cloud is not None and
+                           now - self.obstacle_cloud_t <= self.terrain_timeout)
             odom_fresh = (self.odom is not None and
                           now - self.odom_t <= self.odom_timeout)
             feature = SpeedFeatures(valid=False)
-            if cmd_fresh and map_fresh and scan_fresh and odom_fresh:
+            if cmd_fresh and map_fresh and cloud_fresh and odom_fresh:
                 robot_xy = self._robot_pose_map()
                 if robot_xy is not None:
                     info = self.map_msg.info
                     origin = (info.origin.position.x, info.origin.position.y)
                     res = info.resolution
-                    ahead, kappa, tangent, remaining = self._path_window(robot_xy)
+                    ahead, kappa, tangent, remaining, obstacle_path = self._path_window(robot_xy)
                     clearance = sample_clearance(
                         self.clearance_grid, res, origin, robot_xy[0], robot_xy[1])
                     for px, py in ahead:
                         clearance = min(clearance, sample_clearance(
                             self.clearance_grid, res, origin, px, py))
-                    obstacle, obstacle_lateral = self._map_scan_obstacle(
-                        robot_xy, tangent)
+                    obstacle, obstacle_lateral = self._map_cloud_obstacle(
+                        robot_xy, tangent, obstacle_path)
                     speed_now = math.hypot(
                         float(self.odom.twist.twist.linear.x),
                         float(self.odom.twist.twist.linear.y))
@@ -591,7 +763,8 @@ def start_ros_node():
                         clearance=clearance,
                         obstacle_distance=obstacle,
                         curvature=kappa,
-                        recovery=now < self.recovery_until,
+                        recovery=(now < self.recovery_until or
+                                  now < self.controller_escape_until),
                         valid=True,
                         speed=speed_now,
                         goal_distance=remaining,
@@ -615,6 +788,8 @@ def start_ros_node():
             self.pub.publish(out)
             if now - self.last_log >= self.log_period:
                 self.last_log = now
+                policy_key = (policy_state_key(feature)
+                              if self.policy and feature.valid else None)
                 payload = {
                     'selected_level': decision['selected_level'],
                     'output_limit': decision['output_limit'],
@@ -622,8 +797,12 @@ def start_ros_node():
                     'valid': feature.valid,
                     'clearance': feature.clearance,
                     'obstacle_distance': feature.obstacle_distance,
+                    'obstacle_lateral': feature.obstacle_lateral,
                     'curvature': feature.curvature,
+                    'goal_distance': feature.goal_distance,
+                    'speed': feature.speed,
                     'recovery': feature.recovery,
+                    'policy_key': policy_key,
                     'cmd_speed': math.hypot(out.linear.x, out.linear.y),
                 }
                 self.get_logger().info(json.dumps(payload))

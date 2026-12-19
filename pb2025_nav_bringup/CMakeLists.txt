@@ -15,6 +15,8 @@ endif()
 
 install(PROGRAMS ../tools/navigation_diagnostics/grid_margin.py
   DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS ../tools/nav_sensor_spin.py
+  DESTINATION lib/${PROJECT_NAME} RENAME imu_frame_rotator)
 
 ament_auto_package(
   INSTALL_TO_SHARE
