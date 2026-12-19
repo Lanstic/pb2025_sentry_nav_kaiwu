@@ -85,3 +85,13 @@ def test_preflight_rejects_wrong_scan_and_boot_spin():
         with pytest.raises(RuntimeError):
             validate_pipeline(config)
         values[name] = previous
+
+
+def test_process_state_tolerates_nul_padding_and_partial_lines(monkeypatch, tmp_path):
+    from nav_processes import roots
+
+    state = tmp_path / 'pids'
+    state.write_bytes(b'driver 1 2\n\x00\x00\x00\nbroken\nfilter 3 4\n')
+    import nav_processes
+    monkeypatch.setattr(nav_processes, 'PIDS', state)
+    assert roots() == {1: ('driver', 2), 3: ('filter', 4)}

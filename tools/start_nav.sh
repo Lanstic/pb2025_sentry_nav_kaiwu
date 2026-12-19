@@ -147,6 +147,7 @@ spawn() {
 verify_children() {
     local label pid born
     while read -r label pid born; do
+        [[ -n "$label" && "$pid" =~ ^[0-9]+$ && "$born" =~ ^[0-9]+$ ]] || continue
         alive "$pid" "$born" || { echo "$label 启动失败，查看 $run/$label.log" >&2; return 1; }
     done < "$state/pids"
 }

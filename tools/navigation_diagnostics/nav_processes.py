@@ -14,10 +14,20 @@ PIDS = STATE / 'pids'
 def roots():
     if not PIDS.exists():
         return {}
+    # A power loss/corrupted append can leave NUL padding or partial lines in
+    # the state file. Ignore malformed records; live processes are still found
+    # by the /proc ownership scan and logged children.
+    raw = PIDS.read_bytes().replace(b'\x00', b'')
     result = {}
-    for line in PIDS.read_text().splitlines():
-        label, pid, ticks = line.split()
-        result[int(pid)] = (label, int(ticks))
+    for line in raw.decode('utf-8', 'ignore').splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        label, pid, ticks = parts
+        try:
+            result[int(pid)] = (label, int(ticks))
+        except ValueError:
+            continue
     return result
 
 
