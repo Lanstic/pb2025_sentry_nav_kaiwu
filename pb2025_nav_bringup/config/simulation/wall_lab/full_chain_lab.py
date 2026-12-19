@@ -85,7 +85,7 @@ def make_dynamic(opt):
         # keep moving off the path instead of parking on it.
         half = 3.0 * speed
         waypoints = [(0.0, -2.0, -half), (start, -2.0, -half),
-                     (start + (half + 3.0) / speed, -2.0, 3.0)]
+                     (start + (half + 6.0) / speed, -2.0, 6.0)]
     elif scenario == 'headon':
         # Approach the westbound robot from ahead (x=-4.0 toward the origin).
         waypoints = [(0.0, -4.0, 0.0), (start, -4.0, 0.0),
@@ -130,7 +130,8 @@ def replace_value(obj):
 
 def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_heading=0.1,
                  scan_angle_increment=None, nav_profile='current', linear_limit=0.30,
-                 smoother_accel=4.5, terrain_layer=False, use_speed_limiter=False):
+                 smoother_accel=4.5, terrain_layer=False, use_speed_limiter=False,
+                 localization_map=None):
     bringup = ROOT / 'pb2025_nav_bringup'
     directory = bringup / 'config/reality'
     params = yaml.safe_load((directory / 'nav2_params.yaml').read_text().replace(
@@ -152,13 +153,21 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
             cm.pop('intensity_voxel_layer', None)
         cm['static_layer']['plugin'] = 'nav2_costmap_2d::StaticLayer'
         cm['static_layer']['map_subscribe_transient_local'] = True
-        cm['static_layer']['map_topic'] = '/global_grid_input' if name == 'global_costmap' else '/map'
+        if localization_map:
+            cm['static_layer']['map_topic'] = '/map'
+        else:
+            cm['static_layer']['map_topic'] = (
+                '/global_grid_input' if name == 'global_costmap' else '/map')
     params['planner_server']['ros__parameters']['GridBased']['allow_unknown'] = False
     # The stock BackUp behavior keeps the BT recovery server loadable in
     # simulation even when the optional custom behavior plugin is unavailable.
     params['behavior_server']['ros__parameters']['backup']['plugin'] = 'nav2_behaviors/BackUp'
-    params['global_costmap']['global_costmap']['ros__parameters'].update(
-        width=5, height=5, origin_x=-2.5, origin_y=-2.5)
+    if not localization_map:
+        params['global_costmap']['global_costmap']['ros__parameters'].update(
+            width=5, height=5, origin_x=-2.5, origin_y=-2.5)
+    if localization_map:
+        params.setdefault('map_server', {}).setdefault('ros__parameters', {})[
+            'yaml_filename'] = str(localization_map)
     params['pointcloud_to_laserscan']['ros__parameters'].update(
         target_frame='base_footprint', min_height=min_height, max_height=1.5,
         min_intensity=0.0, max_intensity=255.0)
@@ -803,11 +812,17 @@ def launch_nodes(opt, params_file, out):
         '--ros-args', '-r', '__node:=pointcloud_to_laserscan',
         '--params-file', str(params_file),
         '-r', 'cloud_in:=cloud_no_self', '-r', 'scan:=obstacle_scan'])
-    spawn('slam_toolbox', [
-        '/opt/ros/humble/lib/slam_toolbox/sync_slam_toolbox_node',
-        '--ros-args', '-r', '__node:=slam_toolbox', '--params-file', str(params_file)])
-    spawn('grid_margin', [
-        sys.executable, str(ROOT / 'tools/navigation_diagnostics/grid_margin.py')])
+    localization = bool(getattr(opt, 'localization_map', None))
+    if localization:
+        spawn('map_server', [
+            ros_exe('nav2_map_server', 'map_server'), '--ros-args',
+            '--params-file', str(params_file)])
+    else:
+        spawn('slam_toolbox', [
+            '/opt/ros/humble/lib/slam_toolbox/sync_slam_toolbox_node',
+            '--ros-args', '-r', '__node:=slam_toolbox', '--params-file', str(params_file)])
+        spawn('grid_margin', [
+            sys.executable, str(ROOT / 'tools/navigation_diagnostics/grid_margin.py')])
     spawn('static_map_odom', [
         '/opt/ros/humble/lib/tf2_ros/static_transform_publisher',
         '--x', '0', '--y', '0', '--z', '0', '--roll', '0', '--pitch', '0', '--yaw', '0',
@@ -857,10 +872,13 @@ def launch_nodes(opt, params_file, out):
     spawn('bt_navigator', [
         ros_exe('nav2_bt_navigator', 'bt_navigator'), '--ros-args',
         '--params-file', str(params_file), '-r', 'cmd_vel:=cmd_vel_nav2_result'])
+    manager_nodes = ('map_server,planner_server,controller_server,behavior_server,'
+                     'velocity_smoother,bt_navigator' if localization else
+                     'planner_server,controller_server,behavior_server,'
+                     'velocity_smoother,bt_navigator')
     spawn('manager', [
         ros_exe('nav2_lifecycle_manager', 'lifecycle_manager'), '--ros-args',
-        '-p', 'autostart:=true',
-        '-p', 'node_names:=[planner_server,controller_server,behavior_server,velocity_smoother,bt_navigator]'])
+        '-p', 'autostart:=true', '-p', f'node_names:=[{manager_nodes}]'])
     return procs
 
 
@@ -1199,15 +1217,22 @@ def run(opt):
     world = World(opt.scene, world_file, dynamic=dynamic)
     opt.out_scene = str(world_file)
     path = world.path
+    localization_map = getattr(opt, 'localization_map', None)
+    if localization_map:
+        localization_map = Path(localization_map).resolve()
+        if not localization_map.is_file():
+            raise FileNotFoundError(f'localization map not found: {localization_map}')
+        opt.localization_map = str(localization_map)
     params_file = build_params(
         out, opt.min_height, None, opt.slam_min_travel, opt.slam_min_heading,
         opt.scan_angle_increment, nav_profile=opt.nav_profile,
         linear_limit=opt.linear_limit, smoother_accel=opt.smoother_accel,
         terrain_layer=opt.terrain_layer,
-        use_speed_limiter=getattr(opt, 'use_speed_limiter', False))
+        use_speed_limiter=getattr(opt, 'use_speed_limiter', False),
+        localization_map=localization_map)
     (out / 'scene.json').write_text(json.dumps(
         dict(path=path.tolist(), walls=world.boxes, low_boxes=world.low_boxes,
-             dynamic=dynamic)))
+             dynamic=dynamic, localization_map=str(localization_map) if localization_map else None)))
     procs = []
     node = None
     try:
@@ -1251,7 +1276,9 @@ def run(opt):
                         node.sim_time >= WARMUP_S and node.map_msg is not None):
                     if not ready_logged:
                         ready_logged = True
-                    info = node.grid_msg.info if node.grid_msg is not None else None
+                    grid_msg = (node.map_msg if getattr(opt, 'localization_map', None)
+                                else node.grid_msg)
+                    info = grid_msg.info if grid_msg is not None else None
                     ok = False
                     if info is not None:
                         key = (round(info.origin.position.x, 3), round(info.origin.position.y, 3),
@@ -1261,7 +1288,7 @@ def run(opt):
                             node._grid_key_since = time.monotonic()
                             node._grid_ok_since = None
                         bounds_stable = time.monotonic() - getattr(node, '_grid_key_since', 0.) >= 1.5
-                        arr = np.asarray(node.grid_msg.data, dtype=np.int8).reshape(info.height, info.width)
+                        arr = np.asarray(grid_msg.data, dtype=np.int8).reshape(info.height, info.width)
                         xs = info.origin.position.x + (np.arange(info.width) + .5) * info.resolution
                         ys = info.origin.position.y + (np.arange(info.height) + .5) * info.resolution
                         gx_grid, gy_grid = np.meshgrid(xs, ys)
@@ -1287,7 +1314,7 @@ def run(opt):
                     else:
                         node._grid_ok_since = None
                         if (time.monotonic() - start_wall > 12.0 and
-                                node.grid_msg is not None):
+                                grid_msg is not None):
                             # Proceed anyway for degraded filter variants so the
                             # planner rejection and costmap metrics are recorded.
                             node.goal_grid_ready = False
@@ -1361,6 +1388,8 @@ if __name__ == '__main__':
                     choices=('none', 'crossing', 'headon', 'stop'))
     ap.add_argument('--dynamic-speed', type=float, default=0.6)
     ap.add_argument('--dynamic-start', type=float, default=1.5)
+    ap.add_argument('--localization-map', default=None,
+                    help='prebuilt map.yaml; skip SLAM/grid_margin and use map_server')
     ap.add_argument('--nav-profile', default='current', choices=('current', 'b9', 'release'),
                     help='current production config, b9a4718-style or release-aligned profile')
     ap.add_argument('--linear-limit', type=float, default=None,

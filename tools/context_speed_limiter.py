@@ -37,8 +37,8 @@ class SpeedLimiterCore:
     open_clearance: float = 1.5
     narrow_clearance: float = 0.6
     narrow_min_speed: float = 0.15
-    obstacle_stop: float = 0.55
-    obstacle_margin: float = 0.35
+    obstacle_stop: float = 0.75
+    obstacle_margin: float = 0.45
     obstacle_decel: float = 1.5
     lat_accel: float = 1.0
     recovery_level: float = 0.15
@@ -203,7 +203,7 @@ def _rotate_xy_by_quat(x, y, q):
     )
 
 
-def path_curvature(path_xy, distance_ahead=1.2):
+def path_curvature(path_xy, distance_ahead=1.2, spacing=0.20):
     """Maximum curvature magnitude in the forward window of a 2D path."""
     pts = np.asarray(path_xy, dtype=float)
     if len(pts) < 3:
@@ -213,23 +213,28 @@ def path_curvature(path_xy, distance_ahead=1.2):
     pts = pts[keep]
     if len(pts) < 3:
         return 0.0
-    headings = []
-    lengths = []
-    for a, b in zip(pts[:-1], pts[1:]):
-        seg = float(np.linalg.norm(b - a))
-        lengths.append(seg)
-        headings.append(math.atan2(b[1] - a[1], b[0] - a[0]))
-    headings = np.unwrap(np.asarray(headings))
-    total = 0.0
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    cum = np.r_[0.0, np.cumsum(seg)]
+    total = float(cum[-1])
+    if total < spacing:
+        return 0.0
+    limit = min(total, max(float(distance_ahead), spacing * 2.0))
+    samples = np.arange(0.0, limit + 1e-9, spacing)
+    if len(samples) < 3:
+        samples = np.linspace(0.0, limit, 3)
+    xs = np.interp(samples, cum, pts[:, 0])
+    ys = np.interp(samples, cum, pts[:, 1])
+    resampled = np.column_stack((xs, ys))
     kappa = 0.0
-    for i in range(len(lengths)):
-        total += float(lengths[i])
-        if i + 1 < len(headings):
-            dtheta = abs(float(headings[i + 1] - headings[i]))
-            ds = max(0.5 * (lengths[i] + lengths[i + 1]), 1e-3)
-            kappa = max(kappa, dtheta / ds)
-        if total >= distance_ahead:
-            break
+    for i in range(1, len(resampled) - 1):
+        a = resampled[i] - resampled[i - 1]
+        b = resampled[i + 1] - resampled[i]
+        la, lb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+        if la < 1e-6 or lb < 1e-6:
+            continue
+        cosang = max(-1.0, min(1.0, float(np.dot(a, b) / (la * lb))))
+        angle = math.acos(cosang)
+        kappa = max(kappa, angle / max(0.5 * (la + lb), 1e-3))
     return float(kappa)
 
 
@@ -260,8 +265,8 @@ def start_ros_node():
             self.declare_parameter('open_clearance', 1.5)
             self.declare_parameter('narrow_clearance', 0.6)
             self.declare_parameter('narrow_min_speed', 0.15)
-            self.declare_parameter('obstacle_stop', 0.55)
-            self.declare_parameter('obstacle_margin', 0.35)
+            self.declare_parameter('obstacle_stop', 0.75)
+            self.declare_parameter('obstacle_margin', 0.45)
             self.declare_parameter('obstacle_decel', 1.5)
             self.declare_parameter('lat_accel', 1.0)
             self.declare_parameter('recovery_level', 0.15)
@@ -419,8 +424,9 @@ def start_ros_node():
             self._map_ready()
             cmd_fresh = (self.cmd is not None and
                          now - self.cmd_t <= self.cmd_timeout)
+            # Static map_server publishes /map once with transient_local
+            # durability; map availability is not a periodic freshness gate.
             map_fresh = (self.map_msg is not None and
-                         now - self.map_t <= self.map_timeout and
                          self.clearance_grid is not None)
             scan_fresh = (self.scan is not None and
                           now - self.scan_t <= self.scan_timeout)

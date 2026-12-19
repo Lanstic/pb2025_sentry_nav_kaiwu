@@ -106,6 +106,21 @@ class Checks(unittest.TestCase):
                 cfg2['fake_vel_transform']['ros__parameters']['input_cmd_vel_topic'],
                 'cmd_vel_speed_limited')
 
+    def test_localization_map_params(self):
+        import tempfile
+        import yaml
+        from full_chain_lab import build_params
+        with tempfile.TemporaryDirectory() as d:
+            map_yaml = Path(d) / 'open_map.yaml'
+            map_yaml.write_text('image: open_map.pgm\n')
+            p = build_params(Path(d), -0.35, nav_profile='release',
+                             localization_map=map_yaml)
+            cfg = yaml.safe_load(p.read_text())
+            grid = cfg['global_costmap']['global_costmap']['ros__parameters']
+            self.assertEqual(grid['static_layer']['map_topic'], '/map')
+            self.assertEqual(cfg['map_server']['ros__parameters']['yaml_filename'],
+                             str(map_yaml))
+
     def test_cdr(self):
         data = serialize(([0, 48_000_000], [[1., 2., 3.], [4., 5., 6.]], [1, 2]), 10)
         m = deserialize_message(data, CustomMsg)

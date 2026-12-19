@@ -36,7 +36,30 @@ WALL_BUILD=<tmp> python3 -m pytest pb2025_nav_bringup/config/simulation/wall_lab
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `base_open5` | open，release，`--linear-limit 0.40`，含限速 | True | 4 | 0.130 | 0.3835 | 2.023 | — | 0 | 14.79 |
 | `open_fast` | open，release，`--linear-limit 2.0`，含限速 | True | 4 | 0.131 | 1.6316 | 2.069 | — | 0 | 9.41 |
-| `dyn_cross2` | open，release，`--linear-limit 0.80`，crossing speed 0.5 start 0 | False | None（超时） | 3.018 | 0.7657 | 1.499 | 0.417 | 0 | 19.97 |
+| `dyn_cross2` | open，release，`--linear-limit 0.80`，crossing speed 0.5 start 0（建图模式，旧） | False | None（超时） | 3.018 | 0.7657 | 1.499 | 0.417 | 0 | 19.97 |
+
+## 3.1 预建地图 + 不建图导航模式复测
+
+为消除动态障碍写入 SLAM 静态地图造成的“幽灵障碍”，`full_chain_lab.py` 增加
+`--localization-map <map.yaml>`：
+- 跳过 `slam_toolbox` 与 `grid_margin`，启动 `map_server` 加载静态地图；
+- 全局/局部静态层统一使用 `/map`；
+- 仍使用仿真真值 odom/TF 作为定位基准（未运行生产 `small_gicp`，本地未构建该包）；
+- 其余感知、自转、规则限速和动态障碍链路不变。
+
+仿真 `open` 场地使用的预建静态地图为 `wall_lab/open_map.yaml` / `open_map.pgm`
+（由 `open` 场景围墙几何离线生成，分辨率 0.05 m，262×262）。
+
+| 运行 | 场景 / 参数 | pass | action | 到点误差 m | 实际速度峰值 m/s | 最小净空 m | 最小动态净空 m | 动态碰撞 | 时长 s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `base_local2` | open，静态地图，release，`--linear-limit 0.40` | True | 4 | 0.133 | 0.3835 | 2.059 | — | 0 | 15.97 |
+| `open_fast_local` | open，静态地图，release，`--linear-limit 2.0` | True | 4 | 0.131 | 1.5742 | 1.921 | — | 0 | 8.64 |
+| `dyn_cross_local4` | open，静态地图，release，`--linear-limit 0.80`，crossing speed 0.5 start 0 | True | 4 | 0.131 | 0.7671 | 1.389 | 0.227 | 0 | 21.92 |
+
+结论：切到预建地图/不建图模式后，动态横穿场景完整通过：规则限速层在约 2 s 因障碍
+降到零速停车让行，障碍通过后恢复并绕行到点；最小动态净空 0.227 m，无碰撞。同时将
+障碍停车阈值提高到 `obstacle_stop=0.75 m`、预测余量 `obstacle_margin=0.45 m`，并
+修复曲率计算受规划路径采样抖动影响的问题（改为沿路径 0.2 m 重采样后计算转角曲率）。
 
 关键观察：
 
@@ -70,12 +93,13 @@ export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=199 IGN_IP=127.0.0.1 IGN_PARTITION=spe
 
 cd pb2025_nav_bringup/config/simulation/wall_lab
 python3 -u full_chain_lab.py --out /tmp/speed_runs/repro_open \
-  --scene open --nav-profile release --linear-limit 0.40 --use-speed-limiter \
+  --scene open --localization-map open_map.yaml \
+  --nav-profile release --linear-limit 0.40 --use-speed-limiter \
   --goal-distance 3.5 --max-trial-s 25 --goal-timeout-s 20 --filter full \
   --min-height 0.05 --spin-rate 3 --max-total-wz 3 --gimbal-max-rate 8 \
   --scan-noise-scale 0 --scan-stride 16 --slam-min-travel 0 --slam-min-heading 0 \
   --seed 42 --bag /home/whiper/ros_ws/pb2025_loopback_ws/diagnostics/jetson_static_20261209_214830/bag/bag_0.db3
 ```
 
-动态障碍将 `--scene open --linear-limit 0.80` 改为
+动态障碍将 `--linear-limit 0.80` 改为
 `--dynamic-scenario crossing --dynamic-speed 0.5 --dynamic-start 0.0`。
