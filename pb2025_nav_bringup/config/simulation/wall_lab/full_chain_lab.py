@@ -128,7 +128,7 @@ def replace_value(obj):
 
 def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_heading=0.1,
                  scan_angle_increment=None, nav_profile='current', linear_limit=0.30,
-                 smoother_accel=4.5, terrain_layer=False):
+                 smoother_accel=4.5, terrain_layer=False, use_speed_limiter=False):
     bringup = ROOT / 'pb2025_nav_bringup'
     directory = bringup / 'config/reality'
     params = yaml.safe_load((directory / 'nav2_params.yaml').read_text().replace(
@@ -167,11 +167,10 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
         scan_topic='obstacle_scan', base_frame='base_footprint',
         odom_frame='odom', map_frame='map', mode='mapping',
         minimum_travel_distance=min_travel, minimum_travel_heading=min_heading)
-    if nav_profile == 'b9':
-        # b9a4718 navigation profile: restore the smoother in the final
-        # velocity chain, the 600x30 MPPI budget, the legacy base frame and
-        # the b9 costmap/inflation settings.  Linear speed is limited to the
-        # requested 0.4 m/s-class envelope rather than the old 0.8/1.0 limits.
+    if nav_profile in ('b9', 'release'):
+        # b9/release profile: smoother in the final velocity chain, 600x30
+        # MPPI budget and the nav base frame gimbal_yaw_fake. The release
+        # profile keeps the release inflation radius/cost scale (0.65/3.0).
         fp = params['controller_server']['ros__parameters']['FollowPath']
         fp.update(
             time_steps=30, batch_size=600,
@@ -188,14 +187,17 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
             min_velocity=[-float(linear_limit), -float(linear_limit), 0.0],
             max_accel=[float(smoother_accel), float(smoother_accel), 5.0],
             max_decel=[-float(smoother_accel), -float(smoother_accel), -5.0])
-        # b9a4718 used gimbal_yaw_fake as the navigation base frame; the
-        # chassis is decoupled from the gimbal by fake_vel_transform.
         for node_name in ('bt_navigator', 'behavior_server'):
             params[node_name]['ros__parameters']['robot_base_frame'] = 'gimbal_yaw_fake'
         for name in ('global_costmap', 'local_costmap'):
             cm = params[name][name]['ros__parameters']
             cm['robot_base_frame'] = 'gimbal_yaw_fake'
-            cm['inflation_layer'].update(cost_scaling_factor=4.0, inflation_radius=0.70)
+            if nav_profile == 'b9':
+                cm['inflation_layer'].update(cost_scaling_factor=4.0,
+                                             inflation_radius=0.70)
+            else:
+                cm['inflation_layer'].update(cost_scaling_factor=3.0,
+                                             inflation_radius=0.65)
         params['fake_vel_transform']['ros__parameters'].update(
             input_cmd_vel_topic='cmd_vel_nav2_result',
             output_cmd_vel_topic='/cmd_vel_raw',
@@ -207,6 +209,9 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
     else:
         params['fake_vel_transform']['ros__parameters'].update(
             spin_while_moving=True, init_spin_speed=0.0, always_spin=False)
+    if use_speed_limiter:
+        params['fake_vel_transform']['ros__parameters']['input_cmd_vel_topic'] = (
+            'cmd_vel_speed_limited')
     params.setdefault('controller_server', {}).setdefault('ros__parameters', {})
     if project_z_min is not None:
         params['pointcloud_to_laserscan']['ros__parameters']['min_height'] = project_z_min
@@ -257,6 +262,8 @@ class FullChain(Node):
         self.cmd_raw_t = None
         self.cmd_ctrl = Twist()
         self.cmd_ctrl_t = None
+        self.cmd_lim = Twist()
+        self.cmd_lim_t = None
         self.cmd_gimbal = None
         self.cmd_gimbal_t = None
         self.odom_fake = None
@@ -279,6 +286,8 @@ class FullChain(Node):
         self.create_subscription(Twist, '/cmd_vel', lambda m: self.set_twist('cmd', m), 10)
         self.create_subscription(Twist, '/cmd_vel_raw', lambda m: self.set_twist('raw', m), 10)
         self.create_subscription(Twist, '/cmd_vel_controller', lambda m: self.set_twist('ctrl', m), 10)
+        self.create_subscription(Twist, '/cmd_vel_speed_limited',
+                                 lambda m: self.set_twist('lim', m), 10)
         self.create_subscription(JointState, '/cmd_gimbal_joint', self.on_gimbal, 10)
         self.create_subscription(Odometry, '/odometry_fake', self.on_odom_fake, best)
         self.create_subscription(NavPath, '/plan', self.on_plan, 10)
@@ -340,6 +349,8 @@ class FullChain(Node):
             self.cmd, self.cmd_t = msg, stamp
         elif name == 'raw':
             self.cmd_raw, self.cmd_raw_t = msg, stamp
+        elif name == 'lim':
+            self.cmd_lim, self.cmd_lim_t = msg, stamp
         else:
             self.cmd_ctrl, self.cmd_ctrl_t = msg, stamp
 
@@ -644,6 +655,7 @@ class FullChain(Node):
             cmd_wz=float(cmd.angular.z),
             cmd_raw_speed=math.hypot(self.cmd_raw.linear.x, self.cmd_raw.linear.y),
             cmd_ctrl_speed=math.hypot(self.cmd_ctrl.linear.x, self.cmd_ctrl.linear.y),
+            cmd_lim_speed=math.hypot(self.cmd_lim.linear.x, self.cmd_lim.linear.y),
             gimbal_axis_deg=math.degrees(axis),
             plan_tangent_deg=plan_tan, clearance=clearance,
             dynamic_clearance_m=dyn_clearance,
@@ -802,6 +814,12 @@ def launch_nodes(opt, params_file, out):
         '/opt/ros/humble/lib/tf2_ros/static_transform_publisher',
         '--x', '0', '--y', '0', '--z', '0', '--roll', '0', '--pitch', '0', '--yaw', '0',
         '--frame-id', 'gimbal_yaw', '--child-frame-id', 'front_mid360'])
+    if getattr(opt, 'use_speed_limiter', False):
+        levels = ','.join(f'{float(v):g}' for v in opt.speed_limit_levels)
+        spawn('context_speed_limiter', [
+            sys.executable, str(ROOT / 'tools/context_speed_limiter.py'), '--ros-args',
+            '-r', '__node:=context_speed_limiter',
+            '-p', f'levels:=[{levels}]'])
     spawn('fake_vel_transform', [
         ros_exe('fake_vel_transform', 'fake_vel_transform_node'),
         '--ros-args', '-r', '__node:=fake_vel_transform', '--params-file', str(params_file)])
@@ -1183,7 +1201,8 @@ def run(opt):
         out, opt.min_height, None, opt.slam_min_travel, opt.slam_min_heading,
         opt.scan_angle_increment, nav_profile=opt.nav_profile,
         linear_limit=opt.linear_limit, smoother_accel=opt.smoother_accel,
-        terrain_layer=opt.terrain_layer)
+        terrain_layer=opt.terrain_layer,
+        use_speed_limiter=getattr(opt, 'use_speed_limiter', False))
     (out / 'scene.json').write_text(json.dumps(
         dict(path=path.tolist(), walls=world.boxes, low_boxes=world.low_boxes,
              dynamic=dynamic)))
@@ -1340,14 +1359,19 @@ if __name__ == '__main__':
                     choices=('none', 'crossing', 'headon', 'stop'))
     ap.add_argument('--dynamic-speed', type=float, default=0.6)
     ap.add_argument('--dynamic-start', type=float, default=1.5)
-    ap.add_argument('--nav-profile', default='current', choices=('current', 'b9'),
-                    help='current production config or b9a4718-style navigation profile')
+    ap.add_argument('--nav-profile', default='current', choices=('current', 'b9', 'release'),
+                    help='current production config, b9a4718-style or release-aligned profile')
     ap.add_argument('--linear-limit', type=float, default=None,
-                    help='planar speed limit in m/s (b9 default 0.40, current 0.30)')
+                    help='planar speed limit in m/s (b9/release default 0.40, current 0.30)')
     ap.add_argument('--smoother-accel', type=float, default=4.5,
-                    help='b9 profile velocity_smoother accel/decel limit')
+                    help='velocity_smoother accel/decel limit')
     ap.add_argument('--terrain-layer', choices=('on', 'off'), default=None,
-                    help='b9 profile IntensityVoxelLayer + terrain nodes (default on for b9)')
+                    help='IntensityVoxelLayer + terrain nodes (default on for b9/release)')
+    ap.add_argument('--use-speed-limiter', action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help='insert context_speed_limiter before fake_vel_transform')
+    ap.add_argument('--speed-limit-levels', default='0.15,0.3,0.5,0.8,1.2,1.6,2.0',
+                    help='comma-separated discrete speed levels in m/s')
     ap.add_argument('--filter', default='full', choices=('raw', 'cylinder', 'ground', 'full'))
     ap.add_argument('--min-height', type=float, default=-.35)
     ap.add_argument('--spin-rate', type=float, default=3.)
@@ -1384,11 +1408,15 @@ if __name__ == '__main__':
     ap.add_argument('--self-filter-ground', type=int)
     args = ap.parse_args()
     if args.linear_limit is None:
-        args.linear_limit = 0.40 if args.nav_profile == 'b9' else 0.30
+        args.linear_limit = 0.40 if args.nav_profile in ('b9', 'release') else 0.30
     if args.terrain_layer is None:
-        args.terrain_layer = (args.nav_profile == 'b9')
+        args.terrain_layer = (args.nav_profile in ('b9', 'release'))
     else:
         args.terrain_layer = (args.terrain_layer == 'on')
+    if args.use_speed_limiter is None:
+        args.use_speed_limiter = (args.nav_profile == 'release')
+    args.speed_limit_levels = [float(v) for v in args.speed_limit_levels.split(',')
+                               if v.strip()]
     if args.filter == 'raw':
         args.self_filter_radius, args.self_filter_ground = 0., 0
     elif args.filter == 'cylinder':

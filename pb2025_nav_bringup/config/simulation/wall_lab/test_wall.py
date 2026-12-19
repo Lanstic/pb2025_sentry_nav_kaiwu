@@ -84,6 +84,28 @@ class Checks(unittest.TestCase):
         bad = summarize_dynamic(rows + [{'dynamic_clearance_m': 0.04}], 0.10)
         self.assertFalse(bad['dynamic_pass'])
 
+    def test_release_profile_parameters(self):
+        import tempfile
+        import yaml
+        from full_chain_lab import build_params
+        with tempfile.TemporaryDirectory() as d:
+            p = build_params(Path(d), -0.35, nav_profile='release', linear_limit=0.40)
+            cfg = yaml.safe_load(p.read_text())
+            fp = cfg['controller_server']['ros__parameters']['FollowPath']
+            self.assertEqual((fp['time_steps'], fp['batch_size']), (30, 600))
+            self.assertEqual((fp['vx_max'], fp['vy_max']), (0.40, 0.40))
+            vs = cfg['velocity_smoother']['ros__parameters']
+            self.assertEqual(vs['max_velocity'][:2], [0.40, 0.40])
+            fv = cfg['fake_vel_transform']['ros__parameters']
+            self.assertEqual(fv['input_cmd_vel_topic'], 'cmd_vel_nav2_result')
+            self.assertEqual(fv['output_cmd_vel_topic'], '/cmd_vel_raw')
+            p2 = build_params(Path(d), -0.35, nav_profile='release',
+                              linear_limit=0.40, use_speed_limiter=True)
+            cfg2 = yaml.safe_load(p2.read_text())
+            self.assertEqual(
+                cfg2['fake_vel_transform']['ros__parameters']['input_cmd_vel_topic'],
+                'cmd_vel_speed_limited')
+
     def test_cdr(self):
         data = serialize(([0, 48_000_000], [[1., 2., 3.], [4., 5., 6.]], [1, 2]), 10)
         m = deserialize_message(data, CustomMsg)
