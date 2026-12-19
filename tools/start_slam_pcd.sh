@@ -2,23 +2,28 @@
 # SLAM-only mapping with Point-LIO PCD saving enabled (no Nav2 navigation).
 # Starts driver/livox/IMU rotator/self-filter/loam_interface/
 # sensor_scan_generation/fake_vel_transform and slam_launch.py only.
+# On start: also opens RViz (slam_mapping.rviz) on the local display when
+# available; closing RViz alone does not stop SLAM/mapping.
 # On stop: saves the occupancy grid map to ~/maps/slam_<timestamp>/map.{yaml,pgm},
 # waits for point_lio to write PCD/scans.pcd, and copies it to scans.pcd.
-# Usage: bash ~/start_slam_pcd.sh [start|stop|status|check]
+# Usage: bash ~/start_slam_pcd.sh [start|stop|status|check] [--no-rviz]
 set -eo pipefail
 umask 077
 tools="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 state="$HOME/.local/state/sentry_slam_pcd"
 action=start
+rviz_enabled=1
 for arg in "$@"; do
     case "$arg" in
         start|stop|status|check) action="$arg" ;;
+        --no-rviz) rviz_enabled=0 ;;
         -h|--help)
-            echo "用法: bash ~/start_slam_pcd.sh [start|stop|status|check]"
-            echo "  start   仅启动 SLAM 建图（不含 Nav2 导航/规划/控制器）并开启 PCD 保存"
-            echo "  stop    保存栅格地图 + 等待 Point-LIO 写 PCD 后停止全部进程"
+            echo "用法: bash ~/start_slam_pcd.sh [start|stop|status|check] [--no-rviz]"
+            echo "  start   仅启动 SLAM 建图（不含 Nav2 导航/规划/控制器）、开启 PCD 保存，并默认打开 RViz 可视化"
+            echo "  stop    保存栅格地图 + 等待 Point-LIO 写 PCD 后停止全部进程（含 RViz）"
             echo "  status  查看建图进程状态与输出路径"
             echo "  check   离线预检，不启动节点"
+            echo "  --no-rviz  仅 start 时有效，不启动 RViz"
             exit 0 ;;
         *) echo "未知参数: $arg" >&2; exit 2 ;;
     esac
@@ -242,9 +247,11 @@ if [[ $action == check ]]; then
     pcd_dir="$HOME/ros_ws/src/pb2025_sentry_nav_kaiwu/point_lio/PCD"
     [[ -d "$pcd_dir" ]] || { echo "缺少 PCD 目录: $pcd_dir" >&2; exit 1; }
     command -v ros2 >/dev/null
+    command -v rviz2 >/dev/null
     ros2 pkg prefix nav2_map_server >/dev/null
+    [[ -r "$tools/slam_mapping.rviz" ]] || { echo "缺少 RViz 配置: $tools/slam_mapping.rviz" >&2; exit 1; }
     bash -n "$tools/start_slam_pcd.sh"
-    echo "离线预检通过（仅 SLAM 建图 + PCD 保存，不含导航）"
+    echo "离线预检通过（仅 SLAM 建图 + PCD 保存 + RViz 可视化，不含导航）"
     exit 0
 fi
 
@@ -378,6 +385,50 @@ start_stat=$(stat -c '%Y:%s' "$pcd_path" 2>/dev/null || echo '')
 } > "$meta_file"
 
 trap - EXIT INT TERM HUP
+
+# Fall back to the Jetson local GNOME display when launched over plain SSH.
+detect_rviz_display() {
+    local auth
+    if [[ -n ${DISPLAY:-} ]]; then
+        return 0
+    fi
+    [[ -S /tmp/.X11-unix/X0 ]] || return 1
+    export DISPLAY=:0
+    if [[ -z ${XAUTHORITY:-} ]]; then
+        for auth in "/run/user/$(id -u)/gdm/Xauthority" "$HOME/.Xauthority"; do
+            if [[ -r "$auth" ]]; then
+                export XAUTHORITY="$auth"
+                break
+            fi
+        done
+    fi
+    if command -v xset >/dev/null 2>&1; then
+        timeout 2s xset q >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+if (( rviz_enabled )); then
+    if detect_rviz_display; then
+        rviz_config="$tools/slam_mapping.rviz"
+        [[ -r "$rviz_config" ]] || \
+            rviz_config="$NAV_RELEASE/install/pb2025_nav_bringup/share/pb2025_nav_bringup/rviz/nav2_default_view.rviz"
+        if [[ -n ${XAUTHORITY:-} ]]; then
+            spawn rviz env DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" rviz2 -d "$rviz_config"
+        else
+            spawn rviz env DISPLAY="$DISPLAY" rviz2 -d "$rviz_config"
+        fi
+        sleep 2.5
+        if label_pid rviz >/dev/null; then
+            echo "RViz 可视化已启动（DISPLAY=$DISPLAY）。"
+        else
+            echo "警告: RViz 启动失败，查看 $run/rviz.log（SLAM 仍在运行）。" >&2
+        fi
+    else
+        echo "提示: 未检测到可用图形显示，跳过 RViz；可在本地桌面启动或 ssh -X 后重试。" >&2
+    fi
+fi
+
 echo "SLAM 建图已激活（不含 Nav2 导航），Point-LIO PCD 保存已开启。"
 echo "输出目录: $out"
-echo "结束并保存栅格地图和 PCD: bash ~/start_slam_pcd.sh stop"
+echo "关闭 RViz 窗口不会停止建图；结束并保存栅格地图和 PCD: bash ~/start_slam_pcd.sh stop"
