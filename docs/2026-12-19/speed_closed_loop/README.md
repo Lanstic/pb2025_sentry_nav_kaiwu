@@ -103,3 +103,79 @@ python3 -u full_chain_lab.py --out /tmp/speed_runs/repro_open \
 
 动态障碍将 `--linear-limit 0.80` 改为
 `--dynamic-scenario crossing --dynamic-speed 0.5 --dynamic-start 0.0`。
+
+## 5. 参数搜索、档位调整与离散档位 RL 试验
+
+### 5.1 规则参数与安全逻辑改进
+
+为支持批量闭环搜索，`full_chain_lab.py` 增加限速节点参数命令行（`--speed-accel-rate`、
+`--speed-upshift-hold`、`--speed-lat-accel`、`--speed-obstacle-stop`、`--speed-obstacle-decel`、
+`--speed-corridor-half` 等）和 `--speed-policy <json>`；新增 `speed_eval.py` 可直接并行运行多场景。
+
+重要修复与候选参数：
+
+- 障碍制动曲线改为以 `obstacle_stop` 为锚点的连续包络
+  `v <= sqrt(2 * obstacle_decel * (d - obstacle_stop))`，消除到达停车半径前速度上限跳变；
+- 基于预建静态地图过滤已知墙体/静态障碍，只把未在静态地图中的实时点作为动态障碍层输入；
+- 候选规则参数（`d5`）：
+  `accel_rate=4.0, decel_rate=4.0, upshift_hold=0.15, lat_accel=2.5,
+  narrow_clearance=0.45, open_clearance=1.2, obstacle_stop=1.1,
+  obstacle_decel=3.0, corridor_half=1.2`。
+
+在预建地图、不建图模式下，`linear_limit=2.0` 的闭环对照（同 seed 42）：
+
+| 场景 / 组 | pass | 时长 s | 实际峰值 m/s | 最小净空 m | 最小动态净空 m |
+|---|---|---:|---:|---:|---:|
+| `base_open`（默认规则参数） | True | 7.91 | 1.633 | 2.021 | — |
+| `d5_open`（候选规则参数） | True | 6.99 | 1.813 | 1.966 | — |
+| `base_corner` | True | 9.70 | 0.479 | 0.150 | — |
+| `d5_corner` | True | 6.70 | 1.144 | 0.150 | — |
+| `base_dyn`（默认规则参数） | False | 20.69 | 1.195 | 1.302 | 0.030（碰撞） |
+| `d5_dyn`（候选规则参数） | True | 16.99 | 1.359 | 1.387 | 0.371 |
+| `d5_obstacle` | False | 11.26 | 0.479 | 0.042 | — |
+
+`d5_obstacle` 已到点（action=4），但规划/跟踪在静态障碍拐角处最小净空 0.042 m，
+低于既有 0.05 m 门槛，暂不视为通过；后续需要单独复核该场景的路径与代价地图设置。
+
+### 5.2 离散档位梯子对比
+
+对比默认档位 `0.15/0.3/0.5/0.8/1.2/1.6/2.0` 与备选档位
+`0.2/0.4/0.7/1.0/1.4/1.8/2.0`（均保留 0 停车档），候选参数 `d5` 下：
+
+| 档位组 | open 时长 s | corner 时长 s | dyn_cross 时长 s / 动态净空 m |
+|---|---:|---:|---:|
+| 默认档位 + d5 | 6.99 | 6.70 | 16.99 / 0.371 |
+| 备选档位 + d5 | 6.75 | 6.49 | 16.99 / 0.393 |
+
+备选档位在 open/corner 略快、动态净空略大；作为下一轮候选档位保留，尚未固化到实车。
+
+### 5.3 离散档位 RL（表格 Q-learning）
+
+新增 `rl_speed_train.py`：在本机轻量路径跟随代理环境中训练表格 Q-learning，状态为
+`clearance / obstacle_distance / curvature` 的离散分箱，动作为 8 个离散速度档位（含 0），
+奖励包含前进进度、时间、动态净空风险与碰撞惩罚；训练 12000 episode，按代理评估选最优
+checkpoint（episode 8500），导出 12 个状态的查表策略
+`docs/2026-12-19/speed_closed_loop/rl_policy.json`。
+
+代理评估最优 checkpoint：open 2.1 s/峰值 2.0 m/s，corner 1.6 s/峰值 2.0 m/s，
+dyn_cross 7.3 s、最小动态净空 0.195 m，均成功无碰撞。将同一策略通过
+`context_speed_limiter.py --speed-policy` 接入完整 ROS/Gazebo 闭环（参数同上 `d5`）验证：
+
+| 运行 | pass | action | 时长 s | 终点误差 m | 实际峰值 m/s | 最小净空 m | 最小动态净空 m |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `rl_open` | True | 4 | 6.60 | 0.129 | 1.773 | 2.059 | — |
+| `rl_corner` | True | 4 | 5.88 | 0.124 | 1.212 | 0.150 | — |
+| `rl_dyn` | True | 4 | 18.06 | 0.131 | 1.150 | 1.549 | 0.537 |
+
+结果：RL 查表策略在完整闭环中三个场景均通过；相较 `d5` 规则基线，open/corner 耗时略降
+（6.60 vs 6.99 s、5.88 vs 6.70 s），动态场景更保守（18.06 vs 16.99 s，动态净空 0.537 vs 0.371 m）。
+这说明离散档位 RL 路线可运行，但当前代理状态分箱较粗、训练样本与场景覆盖有限，尚不能稳定
+全面超过调参后的规则层；下一步可扩充状态特征/训练场景并做多随机种子对照。
+
+### 5.4 测试与边界
+
+- `pytest tools/navigation_diagnostics/test_speed_limiter.py -q`：9 项通过；
+- `wall_lab` 测试：12 项通过；
+- 新增 `make_scene_map.py` 生成 `chain_outer_map`、`chain_obstacle_map`、`low_chain_map`
+  预建静态地图，用于不建图场景回归；
+- 本轮仍只在仿真，不修改实车默认参数、`start_nav.sh`、Jetson 发布目录或固件。

@@ -12,6 +12,25 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 
 LEVELS = (0.0, 0.15, 0.30, 0.50, 0.80, 1.20, 1.60, 2.00)
+POLICY_BINS = {
+    'clearance': (0.45, 0.6, 0.9, 1.2, 1.8),
+    'obstacle_distance': (0.75, 1.0, 1.5, 2.0, 3.0),
+    'curvature': (0.5, 1.5, 3.0),
+}
+
+
+def _bin_index(value, bins):
+    if not math.isfinite(value):
+        return len(bins)
+    return sum(1 for edge in bins if value > edge)
+
+
+def policy_state_key(feature):
+    """Discretize continuous context features for the tabular RL policy."""
+    return '{}-{}-{}'.format(
+        _bin_index(float(feature.clearance), POLICY_BINS['clearance']),
+        _bin_index(float(feature.obstacle_distance), POLICY_BINS['obstacle_distance']),
+        _bin_index(float(feature.curvature), POLICY_BINS['curvature']))
 
 
 def quantize_level(speed, levels=LEVELS):
@@ -64,15 +83,17 @@ class SpeedLimiterCore:
     def _obstacle_cap(self, distance):
         if distance <= self.obstacle_stop:
             return 0.0
+        # Anchor the braking envelope at obstacle_stop so the allowed speed
+        # reaches zero continuously instead of jumping at the stop radius.
         return math.sqrt(max(
-            0.0, 2.0 * self.obstacle_decel * (distance - self.obstacle_margin)))
+            0.0, 2.0 * self.obstacle_decel * (distance - self.obstacle_stop)))
 
     def _curve_cap(self, kappa):
         if not math.isfinite(kappa) or kappa <= 1e-6:
             return float(self.levels[-1])
         return math.sqrt(self.lat_accel / kappa)
 
-    def step(self, now, feature):
+    def step(self, now, feature, policy_level=None):
         now = float(now)
         dt = 0.0 if self._last_t is None else max(0.0, now - self._last_t)
         self._last_t = now
@@ -97,7 +118,10 @@ class SpeedLimiterCore:
             'recovery': self.recovery_level if feature.recovery else float(self.levels[-1]),
         }
         cap = min(caps.values())
-        level = quantize_level(cap, self.levels)
+        if policy_level is not None:
+            level = quantize_level(float(policy_level) + 1e-9, self.levels)
+        else:
+            level = quantize_level(cap, self.levels)
 
         if not self._initialized:
             self._initialized = True
@@ -129,7 +153,7 @@ class SpeedLimiterCore:
         # slow-variable caps (clearance/curvature) use the slew-limited value.
         hard_limit = min(caps['obstacle'], caps['recovery'])
         self.output_limit = min(self.output_limit, hard_limit)
-        reason = min(caps, key=caps.get)
+        reason = 'policy' if policy_level is not None else min(caps, key=caps.get)
         return {
             'selected_level': self.target_level,
             'target_speed': target,
@@ -189,6 +213,28 @@ def scan_obstacle_distance(scan, heading=0.0, corridor_half_width=0.55):
               for i in range(count)]
     return nearest_corridor_obstacle(
         angles, scan.ranges, heading=heading, corridor_half_width=corridor_half_width)
+
+
+def corridor_obstacle_from_points(points_xy, robot_xy, tangent_xy,
+                                  corridor_half_width=0.55):
+    """Nearest point in the forward corridor along a map-frame tangent."""
+    tx, ty = float(tangent_xy[0]), float(tangent_xy[1])
+    norm = math.hypot(tx, ty)
+    if norm <= 1e-9:
+        return float('inf')
+    tx, ty = tx / norm, ty / norm
+    rx, ry = float(robot_xy[0]), float(robot_xy[1])
+    best = float('inf')
+    for px, py in points_xy:
+        dx, dy = float(px) - rx, float(py) - ry
+        forward = dx * tx + dy * ty
+        if forward <= 1e-6:
+            continue
+        lateral = abs(-dx * ty + dy * tx)
+        if lateral > corridor_half_width:
+            continue
+        best = min(best, math.hypot(dx, dy))
+    return best
 
 
 def _rotate_xy_by_quat(x, y, q):
@@ -281,6 +327,7 @@ def start_ros_node():
             self.declare_parameter('cmd_timeout', 0.35)
             self.declare_parameter('recovery_hold_s', 1.5)
             self.declare_parameter('feedback_topic', '/navigate_to_pose/_action/feedback')
+            self.declare_parameter('policy_file', '')
             self.declare_parameter('log_period', 0.5)
 
             p = self.get_parameter
@@ -319,10 +366,20 @@ def start_ros_node():
             self.map_msg = None
             self.map_t = None
             self.clearance_grid = None
+            self.static_blocked = None
             self.map_dirty = False
             self.recovery_until = 0.0
             self.last_recoveries = 0
             self.last_log = 0.0
+            self.policy = {}
+            policy_path = str(p('policy_file').value)
+            if policy_path:
+                with open(policy_path, encoding='utf-8') as stream:
+                    payload = json.load(stream)
+                self.policy = {str(k): float(v)
+                               for k, v in payload.get('policy', {}).items()}
+                self.get_logger().info(
+                    f'Loaded speed policy {policy_path} with {len(self.policy)} states')
 
             map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                  reliability=ReliabilityPolicy.RELIABLE)
@@ -376,6 +433,7 @@ def start_ros_node():
                 occupancy = np.asarray(self.map_msg.data, dtype=np.int8).reshape(
                     info.height, info.width)
                 self.clearance_grid = build_clearance_grid(occupancy, info.resolution)
+                self.static_blocked = occupancy >= 50
                 self.map_dirty = False
 
         def _robot_pose_map(self):
@@ -394,6 +452,48 @@ def start_ros_node():
             q = tf.transform.rotation
             bx, by = _rotate_xy_by_quat(tangent_map[0], tangent_map[1], q)
             return math.atan2(by, bx)
+
+        def _map_scan_obstacle(self, robot_xy, tangent_map):
+            if self.scan is None or self.static_blocked is None:
+                return float('inf')
+            try:
+                tf = self.tf_buffer.lookup_transform(
+                    'map', self.scan.header.frame_id, Time())
+            except Exception:
+                return float('inf')
+            rot = tf.transform.rotation
+            origin = tf.transform.translation
+            info = self.map_msg.info
+            res = info.resolution
+            ox, oy = info.origin.position.x, info.origin.position.y
+            blocked = self.static_blocked
+            height, width = blocked.shape
+            points = []
+            angle = float(self.scan.angle_min)
+            inc = float(self.scan.angle_increment)
+            for index, distance in enumerate(self.scan.ranges):
+                if math.isfinite(distance) and distance > 0.0:
+                    bx = distance * math.cos(angle + index * inc)
+                    by = distance * math.sin(angle + index * inc)
+                    rx, ry = _rotate_xy_by_quat(bx, by, rot)
+                    mx, my = rx + origin.x, ry + origin.y
+                    col = int(math.floor((mx - ox) / res))
+                    row = int(math.floor((my - oy) / res))
+                    if not (0 <= row < height and 0 <= col < width):
+                        continue
+                    # Ignore returns on the prebuilt static map (walls and
+                    # known prior obstacles); they are handled by planning and
+                    # static clearance, leaving live obstacles for this layer.
+                    r0, r1 = max(0, row - 2), min(height, row + 3)
+                    c0, c1 = max(0, col - 2), min(width, col + 3)
+                    if blocked[r0:r1, c0:c1].any():
+                        continue
+                    points.append((mx, my))
+            if tangent_map is None:
+                tx, ty = _rotate_xy_by_quat(1.0, 0.0, tf.transform.rotation)
+                tangent_map = (tx, ty)
+            return corridor_obstacle_from_points(
+                points, robot_xy, tangent_map, self.corridor_half_width)
 
         def _path_window(self, robot_xy):
             if self.path is None or len(self.path.poses) < 2:
@@ -445,10 +545,7 @@ def start_ros_node():
                     for px, py in ahead:
                         clearance = min(clearance, sample_clearance(
                             self.clearance_grid, res, origin, px, py))
-                    heading = self._heading_in_base(tangent) if tangent else 0.0
-                    obstacle = scan_obstacle_distance(
-                        self.scan, heading=heading,
-                        corridor_half_width=self.corridor_half_width)
+                    obstacle = self._map_scan_obstacle(robot_xy, tangent)
                     feature = SpeedFeatures(
                         clearance=clearance,
                         obstacle_distance=obstacle,
@@ -456,7 +553,10 @@ def start_ros_node():
                         recovery=now < self.recovery_until,
                         valid=True,
                         speed=math.hypot(self.cmd.linear.x, self.cmd.linear.y))
-            decision = self.core.step(now, feature)
+            policy_level = None
+            if self.policy and feature.valid:
+                policy_level = self.policy.get(policy_state_key(feature))
+            decision = self.core.step(now, feature, policy_level=policy_level)
 
             out = Twist()
             if cmd_fresh:

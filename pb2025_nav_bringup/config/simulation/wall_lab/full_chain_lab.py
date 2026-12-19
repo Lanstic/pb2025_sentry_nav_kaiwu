@@ -833,10 +833,33 @@ def launch_nodes(opt, params_file, out):
         '--frame-id', 'gimbal_yaw', '--child-frame-id', 'front_mid360'])
     if getattr(opt, 'use_speed_limiter', False):
         levels = ','.join(f'{float(v):.3f}' for v in opt.speed_limit_levels)
-        spawn('context_speed_limiter', [
+        limiter_args = [
             sys.executable, str(ROOT / 'tools/context_speed_limiter.py'), '--ros-args',
             '-r', '__node:=context_speed_limiter',
-            '-p', f'levels:=[{levels}]'])
+            '-p', f'levels:=[{levels}]']
+        tunables = (
+            ('open_clearance', 'speed_open_clearance'),
+            ('narrow_clearance', 'speed_narrow_clearance'),
+            ('narrow_min_speed', 'speed_narrow_min_speed'),
+            ('obstacle_stop', 'speed_obstacle_stop'),
+            ('obstacle_margin', 'speed_obstacle_margin'),
+            ('obstacle_decel', 'speed_obstacle_decel'),
+            ('lat_accel', 'speed_lat_accel'),
+            ('recovery_level', 'speed_recovery_level'),
+            ('upshift_hold_s', 'speed_upshift_hold'),
+            ('accel_rate', 'speed_accel_rate'),
+            ('decel_rate', 'speed_decel_rate'),
+            ('corridor_half_width', 'speed_corridor_half'),
+            ('lookahead', 'speed_lookahead'),
+        )
+        for param, attr in tunables:
+            limiter_args += ['-p', f'{param}:={float(getattr(opt, attr)):.6f}']
+        if getattr(opt, 'speed_policy', ''):
+            policy_file = Path(opt.speed_policy).resolve()
+            if not policy_file.is_file():
+                raise FileNotFoundError(f'speed policy not found: {policy_file}')
+            limiter_args += ['-p', f'policy_file:={policy_file}']
+        spawn('context_speed_limiter', limiter_args)
     spawn('fake_vel_transform', [
         ros_exe('fake_vel_transform', 'fake_vel_transform_node'),
         '--ros-args', '-r', '__node:=fake_vel_transform', '--params-file', str(params_file)])
@@ -1403,6 +1426,21 @@ if __name__ == '__main__':
                     help='insert context_speed_limiter before fake_vel_transform')
     ap.add_argument('--speed-limit-levels', default='0.15,0.3,0.5,0.8,1.2,1.6,2.0',
                     help='comma-separated discrete speed levels in m/s')
+    ap.add_argument('--speed-open-clearance', type=float, default=1.5)
+    ap.add_argument('--speed-narrow-clearance', type=float, default=0.6)
+    ap.add_argument('--speed-narrow-min-speed', type=float, default=0.15)
+    ap.add_argument('--speed-obstacle-stop', type=float, default=0.75)
+    ap.add_argument('--speed-obstacle-margin', type=float, default=0.45)
+    ap.add_argument('--speed-obstacle-decel', type=float, default=1.5)
+    ap.add_argument('--speed-lat-accel', type=float, default=1.0)
+    ap.add_argument('--speed-recovery-level', type=float, default=0.15)
+    ap.add_argument('--speed-upshift-hold', type=float, default=0.5)
+    ap.add_argument('--speed-accel-rate', type=float, default=1.0)
+    ap.add_argument('--speed-decel-rate', type=float, default=2.0)
+    ap.add_argument('--speed-corridor-half', type=float, default=0.55)
+    ap.add_argument('--speed-lookahead', type=float, default=1.2)
+    ap.add_argument('--speed-policy', default='',
+                    help='optional JSON discrete speed policy table')
     ap.add_argument('--filter', default='full', choices=('raw', 'cylinder', 'ground', 'full'))
     ap.add_argument('--min-height', type=float, default=-.35)
     ap.add_argument('--spin-rate', type=float, default=3.)

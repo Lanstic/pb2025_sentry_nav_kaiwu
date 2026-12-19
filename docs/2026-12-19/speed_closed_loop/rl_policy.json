@@ -1,0 +1,85 @@
+{
+  "best_episode": 8500,
+  "best_score": -10.999999999999991,
+  "bins": {
+    "clearance": [
+      0.45,
+      0.6,
+      0.9,
+      1.2,
+      1.8
+    ],
+    "curvature": [
+      0.5,
+      1.5,
+      3.0
+    ],
+    "obstacle_distance": [
+      0.75,
+      1.0,
+      1.5,
+      2.0,
+      3.0
+    ]
+  },
+  "eval": {
+    "corner": {
+      "collision": false,
+      "min_clearance": 0.15000000000000002,
+      "min_dynamic_clearance": Infinity,
+      "progress": 1.0708333333333335,
+      "speed_max": 2.0,
+      "success": true,
+      "time": 1.6000000000000003
+    },
+    "dyn_cross": {
+      "collision": false,
+      "min_clearance": 2.0000000000000004,
+      "min_dynamic_clearance": 0.19499999999999973,
+      "progress": 1.0242857142857147,
+      "speed_max": 2.0,
+      "success": true,
+      "time": 7.29999999999999
+    },
+    "open": {
+      "collision": false,
+      "min_clearance": 2.0000000000000004,
+      "min_dynamic_clearance": Infinity,
+      "progress": 1.0428571428571431,
+      "speed_max": 2.0,
+      "success": true,
+      "time": 2.1000000000000005
+    }
+  },
+  "levels": [
+    0.0,
+    0.15,
+    0.3,
+    0.5,
+    0.8,
+    1.2,
+    1.6,
+    2.0
+  ],
+  "policy": {
+    "1-5-0": 1.6,
+    "2-5-0": 2.0,
+    "2-5-1": 2.0,
+    "2-5-2": 2.0,
+    "3-5-0": 1.6,
+    "4-5-0": 2.0,
+    "5-0-0": 0.0,
+    "5-1-0": 0.5,
+    "5-2-0": 0.15,
+    "5-3-0": 1.2,
+    "5-4-0": 1.2,
+    "5-5-0": 2.0
+  },
+  "training": {
+    "alpha": 0.15,
+    "episodes": 12000,
+    "epsilon": 0.35,
+    "gamma": 0.95,
+    "seed": 42
+  }
+}
