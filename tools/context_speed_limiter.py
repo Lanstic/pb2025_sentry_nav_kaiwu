@@ -139,16 +139,24 @@ class SpeedLimiterCore:
         }
 
 
-def clearance_at(occupancy, resolution, origin, x, y):
-    """Return free-space clearance in metres; occupied/unknown cells block."""
+def build_clearance_grid(occupancy, resolution):
     blocked = np.asarray(occupancy) != 0
-    dist = distance_transform_edt(~blocked) * float(resolution)
+    return distance_transform_edt(~blocked) * float(resolution)
+
+
+def sample_clearance(grid, resolution, origin, x, y):
     ox, oy = float(origin[0]), float(origin[1])
     col = int(math.floor((float(x) - ox) / float(resolution)))
     row = int(math.floor((float(y) - oy) / float(resolution)))
-    if not (0 <= row < dist.shape[0] and 0 <= col < dist.shape[1]):
+    if not (0 <= row < grid.shape[0] and 0 <= col < grid.shape[1]):
         return 0.0
-    return float(dist[row, col])
+    return float(grid[row, col])
+
+
+def clearance_at(occupancy, resolution, origin, x, y):
+    """Return free-space clearance in metres; occupied/unknown cells block."""
+    grid = build_clearance_grid(occupancy, resolution)
+    return sample_clearance(grid, resolution, origin, x, y)
 
 
 def nearest_corridor_obstacle(angles, ranges, heading=0.0, corridor_half_width=0.55):
@@ -180,6 +188,18 @@ def scan_obstacle_distance(scan, heading=0.0, corridor_half_width=0.55):
         angles, scan.ranges, heading=heading, corridor_half_width=corridor_half_width)
 
 
+def _rotate_xy_by_quat(x, y, q):
+    qx, qy, qz, qw = q.x, q.y, q.z, q.w
+    vx, vy, vz = x, y, 0.0
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+    )
+
+
 def path_curvature(path_xy, distance_ahead=1.2):
     """Maximum curvature magnitude in the forward window of a 2D path."""
     pts = np.asarray(path_xy, dtype=float)
@@ -208,3 +228,267 @@ def path_curvature(path_xy, distance_ahead=1.2):
         if total >= distance_ahead:
             break
     return float(kappa)
+
+
+def start_ros_node():
+    import json
+    import time
+
+    import rclpy
+    from geometry_msgs.msg import Twist
+    from nav_msgs.msg import OccupancyGrid, Odometry, Path as NavPath
+    from rclpy.node import Node
+    from rclpy.qos import (
+        DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
+    from sensor_msgs.msg import LaserScan
+    from tf2_ros import Buffer, TransformListener
+    try:
+        from nav2_msgs.action._navigate_to_pose import NavigateToPose_FeedbackMessage
+    except ImportError:
+        NavigateToPose_FeedbackMessage = None
+
+    class ContextSpeedLimiter(Node):
+        def __init__(self):
+            super().__init__('context_speed_limiter')
+            self.declare_parameter('input_topic', '/cmd_vel_nav2_result')
+            self.declare_parameter('output_topic', '/cmd_vel_speed_limited')
+            self.declare_parameter('levels', list(LEVELS))
+            self.declare_parameter('open_clearance', 1.5)
+            self.declare_parameter('narrow_clearance', 0.6)
+            self.declare_parameter('narrow_min_speed', 0.15)
+            self.declare_parameter('obstacle_stop', 0.55)
+            self.declare_parameter('obstacle_margin', 0.35)
+            self.declare_parameter('obstacle_decel', 1.5)
+            self.declare_parameter('lat_accel', 1.0)
+            self.declare_parameter('recovery_level', 0.15)
+            self.declare_parameter('upshift_hold_s', 0.5)
+            self.declare_parameter('accel_rate', 1.0)
+            self.declare_parameter('decel_rate', 2.0)
+            self.declare_parameter('corridor_half_width', 0.55)
+            self.declare_parameter('lookahead', 1.2)
+            self.declare_parameter('map_timeout', 2.0)
+            self.declare_parameter('scan_timeout', 0.35)
+            self.declare_parameter('odom_timeout', 0.35)
+            self.declare_parameter('cmd_timeout', 0.35)
+            self.declare_parameter('recovery_hold_s', 1.5)
+            self.declare_parameter('feedback_topic', '/navigate_to_pose/_action/feedback')
+            self.declare_parameter('log_period', 0.5)
+
+            p = self.get_parameter
+            levels = tuple(float(v) for v in p('levels').value)
+            self.core = SpeedLimiterCore(
+                levels=levels,
+                open_clearance=p('open_clearance').value,
+                narrow_clearance=p('narrow_clearance').value,
+                narrow_min_speed=p('narrow_min_speed').value,
+                obstacle_stop=p('obstacle_stop').value,
+                obstacle_margin=p('obstacle_margin').value,
+                obstacle_decel=p('obstacle_decel').value,
+                lat_accel=p('lat_accel').value,
+                recovery_level=p('recovery_level').value,
+                upshift_hold_s=p('upshift_hold_s').value,
+                accel_rate=p('accel_rate').value,
+                decel_rate=p('decel_rate').value)
+            self.levels = levels
+            self.corridor_half_width = float(p('corridor_half_width').value)
+            self.lookahead = float(p('lookahead').value)
+            self.map_timeout = float(p('map_timeout').value)
+            self.scan_timeout = float(p('scan_timeout').value)
+            self.odom_timeout = float(p('odom_timeout').value)
+            self.cmd_timeout = float(p('cmd_timeout').value)
+            self.recovery_hold_s = float(p('recovery_hold_s').value)
+            self.log_period = float(p('log_period').value)
+
+            self.cmd = None
+            self.cmd_t = None
+            self.scan = None
+            self.scan_t = None
+            self.odom = None
+            self.odom_t = None
+            self.path = None
+            self.path_t = None
+            self.map_msg = None
+            self.map_t = None
+            self.clearance_grid = None
+            self.map_dirty = False
+            self.recovery_until = 0.0
+            self.last_recoveries = 0
+            self.last_log = 0.0
+
+            map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                 reliability=ReliabilityPolicy.RELIABLE)
+            self.create_subscription(Twist, p('input_topic').value,
+                                     self.on_cmd, 10)
+            self.create_subscription(LaserScan, '/obstacle_scan',
+                                     self.on_scan, qos_profile_sensor_data)
+            self.create_subscription(OccupancyGrid, '/map', self.on_map, map_qos)
+            self.create_subscription(NavPath, '/plan', self.on_path, 10)
+            self.create_subscription(Odometry, '/odometry', self.on_odom,
+                                     qos_profile_sensor_data)
+            if NavigateToPose_FeedbackMessage is not None:
+                self.create_subscription(
+                    NavigateToPose_FeedbackMessage,
+                    p('feedback_topic').value, self.on_feedback, 10)
+            self.pub = self.create_publisher(Twist, p('output_topic').value, 10)
+            self.tf_buffer = Buffer()
+            self.tf_listener = TransformListener(self.tf_buffer, self)
+            self.create_timer(0.05, self.on_timer)
+
+        def on_cmd(self, msg):
+            self.cmd = msg
+            self.cmd_t = time.monotonic()
+
+        def on_scan(self, msg):
+            self.scan = msg
+            self.scan_t = time.monotonic()
+
+        def on_odom(self, msg):
+            self.odom = msg
+            self.odom_t = time.monotonic()
+
+        def on_path(self, msg):
+            self.path = msg
+            self.path_t = time.monotonic()
+
+        def on_map(self, msg):
+            self.map_msg = msg
+            self.map_t = time.monotonic()
+            self.map_dirty = True
+
+        def on_feedback(self, msg):
+            count = int(msg.feedback.number_of_recoveries)
+            if count > self.last_recoveries:
+                self.recovery_until = time.monotonic() + self.recovery_hold_s
+            self.last_recoveries = count
+
+        def _map_ready(self):
+            if self.map_dirty and self.map_msg is not None:
+                info = self.map_msg.info
+                occupancy = np.asarray(self.map_msg.data, dtype=np.int8).reshape(
+                    info.height, info.width)
+                self.clearance_grid = build_clearance_grid(occupancy, info.resolution)
+                self.map_dirty = False
+
+        def _robot_pose_map(self):
+            try:
+                tf = self.tf_buffer.lookup_transform('map', 'base_footprint',
+                                                     rclpy.time.Time())
+            except Exception:
+                return None
+            t = tf.transform.translation
+            return float(t.x), float(t.y)
+
+        def _heading_in_base(self, tangent_map):
+            try:
+                tf = self.tf_buffer.lookup_transform('base_footprint', 'map',
+                                                     rclpy.time.Time())
+            except Exception:
+                return 0.0
+            q = tf.transform.rotation
+            bx, by = _rotate_xy_by_quat(tangent_map[0], tangent_map[1], q)
+            return math.atan2(by, bx)
+
+        def _path_window(self, robot_xy):
+            if self.path is None or len(self.path.poses) < 2:
+                return [], 0.0, None
+            pts = np.asarray([[p.pose.position.x, p.pose.position.y]
+                              for p in self.path.poses], dtype=float)
+            dist = np.hypot(pts[:, 0] - robot_xy[0], pts[:, 1] - robot_xy[1])
+            idx = int(np.argmin(dist))
+            ahead = [pts[idx]]
+            total = 0.0
+            for j in range(idx + 1, len(pts)):
+                step = float(np.linalg.norm(pts[j] - pts[j - 1]))
+                ahead.append(pts[j])
+                total += step
+                if total >= self.lookahead:
+                    break
+            kappa = path_curvature(ahead, self.lookahead) if len(ahead) >= 3 else 0.0
+            tangent = None
+            if len(ahead) >= 2:
+                d = ahead[-1] - ahead[0]
+                n = float(np.linalg.norm(d))
+                if n > 1e-6:
+                    tangent = (float(d[0] / n), float(d[1] / n))
+            return ahead, kappa, tangent
+
+        def on_timer(self):
+            now = time.monotonic()
+            self._map_ready()
+            cmd_fresh = (self.cmd is not None and
+                         now - self.cmd_t <= self.cmd_timeout)
+            map_fresh = (self.map_msg is not None and
+                         now - self.map_t <= self.map_timeout and
+                         self.clearance_grid is not None)
+            scan_fresh = (self.scan is not None and
+                          now - self.scan_t <= self.scan_timeout)
+            odom_fresh = (self.odom is not None and
+                          now - self.odom_t <= self.odom_timeout)
+            feature = SpeedFeatures(valid=False)
+            decision = self.core.step(now, feature)
+            if cmd_fresh and map_fresh and scan_fresh and odom_fresh:
+                robot_xy = self._robot_pose_map()
+                if robot_xy is not None:
+                    info = self.map_msg.info
+                    origin = (info.origin.position.x, info.origin.position.y)
+                    res = info.resolution
+                    ahead, kappa, tangent = self._path_window(robot_xy)
+                    clearance = sample_clearance(
+                        self.clearance_grid, res, origin, robot_xy[0], robot_xy[1])
+                    for px, py in ahead:
+                        clearance = min(clearance, sample_clearance(
+                            self.clearance_grid, res, origin, px, py))
+                    heading = self._heading_in_base(tangent) if tangent else 0.0
+                    obstacle = scan_obstacle_distance(
+                        self.scan, heading=heading,
+                        corridor_half_width=self.corridor_half_width)
+                    feature = SpeedFeatures(
+                        clearance=clearance,
+                        obstacle_distance=obstacle,
+                        curvature=kappa,
+                        recovery=now < self.recovery_until,
+                        valid=True,
+                        speed=math.hypot(self.cmd.linear.x, self.cmd.linear.y))
+                    decision = self.core.step(now, feature)
+
+            out = Twist()
+            if cmd_fresh:
+                vx, vy = float(self.cmd.linear.x), float(self.cmd.linear.y)
+                speed = math.hypot(vx, vy)
+                limit = max(0.0, float(decision['output_limit']))
+                if speed > 1e-9 and limit < speed:
+                    k = limit / speed
+                    vx, vy = vx * k, vy * k
+                out.linear.x = vx
+                out.linear.y = vy
+                out.angular.z = float(self.cmd.angular.z)
+            self.pub.publish(out)
+            if now - self.last_log >= self.log_period:
+                self.last_log = now
+                payload = {
+                    'selected_level': decision['selected_level'],
+                    'output_limit': decision['output_limit'],
+                    'reason': decision['reason'],
+                    'valid': feature.valid,
+                    'clearance': feature.clearance,
+                    'obstacle_distance': feature.obstacle_distance,
+                    'curvature': feature.curvature,
+                    'recovery': feature.recovery,
+                    'cmd_speed': math.hypot(out.linear.x, out.linear.y),
+                }
+                self.get_logger().info(json.dumps(payload))
+
+    rclpy.init()
+    node = ContextSpeedLimiter()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    start_ros_node()
