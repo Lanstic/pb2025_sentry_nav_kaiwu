@@ -81,19 +81,21 @@ def make_dynamic(opt):
     start = max(0.0, float(opt.dynamic_start))
     size = (0.6, 0.6, 0.9)
     if scenario == 'crossing':
-        # Move west->east across the straight x=0 path at y=2.0 after goal start.
-        waypoints = [(0.0, -3.0, 2.0), (start, -3.0, 2.0),
-                     (start + 6.0 / speed, 3.0, 2.0)]
+        # Cross the westbound path at x=-2.0 three seconds after start and
+        # keep moving off the path instead of parking on it.
+        half = 3.0 * speed
+        waypoints = [(0.0, -2.0, -half), (start, -2.0, -half),
+                     (start + (half + 3.0) / speed, -2.0, 3.0)]
     elif scenario == 'headon':
-        # Approach the robot along the path from y=4.0 toward the origin.
-        waypoints = [(0.0, 0.0, 4.0), (start, 0.0, 4.0),
+        # Approach the westbound robot from ahead (x=-4.0 toward the origin).
+        waypoints = [(0.0, -4.0, 0.0), (start, -4.0, 0.0),
                      (start + 4.0 / speed, 0.0, 0.0)]
     else:
         # Same-direction obstacle ahead, then abruptly stops after 1.5 s.
         move_end = start + 1.5
-        y_end = 2.2 + 1.5 * speed
-        waypoints = [(0.0, 0.0, 2.2), (start, 0.0, 2.2),
-                     (move_end, 0.0, y_end), (move_end + 1000.0, 0.0, y_end)]
+        x_end = -2.2 - 1.5 * speed
+        waypoints = [(0.0, -2.2, 0.0), (start, -2.2, 0.0),
+                     (move_end, x_end, 0.0), (move_end + 1000.0, x_end, 0.0)]
     return {'waypoints': waypoints, 'size': size}
 
 
@@ -815,7 +817,7 @@ def launch_nodes(opt, params_file, out):
         '--x', '0', '--y', '0', '--z', '0', '--roll', '0', '--pitch', '0', '--yaw', '0',
         '--frame-id', 'gimbal_yaw', '--child-frame-id', 'front_mid360'])
     if getattr(opt, 'use_speed_limiter', False):
-        levels = ','.join(f'{float(v):g}' for v in opt.speed_limit_levels)
+        levels = ','.join(f'{float(v):.3f}' for v in opt.speed_limit_levels)
         spawn('context_speed_limiter', [
             sys.executable, str(ROOT / 'tools/context_speed_limiter.py'), '--ros-args',
             '-r', '__node:=context_speed_limiter',

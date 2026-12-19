@@ -33,10 +33,11 @@ class World:
         self.name = name
         self.dynamic = dynamic
         if name == 'open':
-            self.boxes = [(-4., -4., -3.9, 8.), (4., -4., 4.1, 8.),
-                          (-4., -4., 4., -3.9), (-4., 8., 4., 8.1)]
+            self.boxes = [(-6., -4., -5.9, 8.), (6., -4., 6.1, 8.),
+                          (-6., -4., 6., -3.9), (-6., 8., 6., 8.1)]
             self.low_boxes = []
-            self.path = line((0, 0), (0, 4.5))
+            # Use the west (-X) sector visible in the archived static bag.
+            self.path = line((0, 0), (-4.5, 0))
         else:
             right = {'oblique': 1.35, 'outer': 4.8, 'tight': .45, 'obstacle': 2.2}.get(name, .55)
             top = 2.80 if name in ('spin', 'inner', 'gap') else 5.4

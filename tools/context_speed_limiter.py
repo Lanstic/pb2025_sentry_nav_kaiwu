@@ -140,7 +140,10 @@ class SpeedLimiterCore:
 
 
 def build_clearance_grid(occupancy, resolution):
-    blocked = np.asarray(occupancy) != 0
+    occ = np.asarray(occupancy)
+    # Unknown cells (-1) are unmapped space beyond the current sweep, not
+    # physical walls. Only occupied cells (>=50) define narrow corridors.
+    blocked = occ >= 50
     return distance_transform_edt(~blocked) * float(resolution)
 
 
@@ -240,6 +243,7 @@ def start_ros_node():
     from rclpy.node import Node
     from rclpy.qos import (
         DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
+    from rclpy.time import Time
     from sensor_msgs.msg import LaserScan
     from tf2_ros import Buffer, TransformListener
     try:
@@ -371,8 +375,7 @@ def start_ros_node():
 
         def _robot_pose_map(self):
             try:
-                tf = self.tf_buffer.lookup_transform('map', 'base_footprint',
-                                                     rclpy.time.Time())
+                tf = self.tf_buffer.lookup_transform('map', 'base_footprint', Time())
             except Exception:
                 return None
             t = tf.transform.translation
@@ -380,8 +383,7 @@ def start_ros_node():
 
         def _heading_in_base(self, tangent_map):
             try:
-                tf = self.tf_buffer.lookup_transform('base_footprint', 'map',
-                                                     rclpy.time.Time())
+                tf = self.tf_buffer.lookup_transform('base_footprint', 'map', Time())
             except Exception:
                 return 0.0
             q = tf.transform.rotation
@@ -425,7 +427,6 @@ def start_ros_node():
             odom_fresh = (self.odom is not None and
                           now - self.odom_t <= self.odom_timeout)
             feature = SpeedFeatures(valid=False)
-            decision = self.core.step(now, feature)
             if cmd_fresh and map_fresh and scan_fresh and odom_fresh:
                 robot_xy = self._robot_pose_map()
                 if robot_xy is not None:
@@ -449,7 +450,7 @@ def start_ros_node():
                         recovery=now < self.recovery_until,
                         valid=True,
                         speed=math.hypot(self.cmd.linear.x, self.cmd.linear.y))
-                    decision = self.core.step(now, feature)
+            decision = self.core.step(now, feature)
 
             out = Twist()
             if cmd_fresh:

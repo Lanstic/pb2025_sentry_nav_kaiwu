@@ -76,7 +76,10 @@ def test_clearance_distance_transform_and_scan_corridor():
     occupancy[0, :] = 100
     occupancy[10, 0:20] = -1
     d = clearance_at(occupancy, 0.05, origin=(-1.25, -1.25), x=0.0, y=0.0)
-    assert 0.6 < d < 1.4
+    assert abs(d - 1.25) < 0.08
+    occupancy[25, 0:20] = 100
+    d_wall = clearance_at(occupancy, 0.05, origin=(-1.25, -1.25), x=0.0, y=0.0)
+    assert 0.2 < d_wall < 0.8
     angles = [-math.pi / 2, 0.0, math.pi / 2]
     ranges = [9.0, 0.9, 0.3]
     result = nearest_corridor_obstacle(angles, ranges, 0.0,
