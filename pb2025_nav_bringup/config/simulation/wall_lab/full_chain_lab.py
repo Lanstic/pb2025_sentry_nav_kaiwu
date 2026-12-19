@@ -888,6 +888,7 @@ def launch_nodes(opt, params_file, out):
             ('accel_rate', 'speed_accel_rate'),
             ('decel_rate', 'speed_decel_rate'),
             ('corridor_half_width', 'speed_corridor_half'),
+            ('obstacle_corridor_half_width', 'speed_obstacle_corridor_half'),
             ('lookahead', 'speed_lookahead'),
         )
         for param, attr in tunables:
@@ -1485,6 +1486,8 @@ if __name__ == '__main__':
     ap.add_argument('--speed-accel-rate', type=float, default=1.0)
     ap.add_argument('--speed-decel-rate', type=float, default=2.0)
     ap.add_argument('--speed-corridor-half', type=float, default=0.55)
+    ap.add_argument('--speed-obstacle-corridor-half', type=float, default=0.55,
+                    help='lateral half-width for obstacles inside path corridor')
     ap.add_argument('--speed-lookahead', type=float, default=1.2)
     ap.add_argument('--speed-policy', default='',
                     help='optional JSON discrete speed policy table')

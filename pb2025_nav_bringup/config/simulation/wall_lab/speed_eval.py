@@ -35,6 +35,7 @@ SCENARIOS = {
     'dyn_stop': dict(scene='open', map='open_map.yaml', goal=3.5,
                      extra=['--dynamic-scenario', 'stop',
                             '--dynamic-speed', '0.5', '--dynamic-start', '0.0']),
+    'open_trap': dict(scene='open_trap', map='open_map.yaml', goal=3.5, extra=[]),
 }
 
 DEFAULT_ARGS = [
@@ -86,10 +87,12 @@ def run_case(case, base_out, base_domain, timeout):
         summary = json.loads(summary_path.read_text())
     else:
         summary = {}
-    keys = ('pass', 'dynamic_ok', 'action_status', 'goal_error_final_m', 'settled',
+    keys = ('pass', 'dynamic_ok', 'action_status', 'action_result_s',
+            'goal_error_final_m', 'settled', 'detour_ratio',
             'speed_actual_max', 'cmd_vel_max', 'min_clearance_m',
             'min_dynamic_clearance_m', 'dynamic_collisions', 'duration_s',
-            'waypoints_succeeded', 'odom_max_gap_ms', 'scan_age_max_ms')
+            'waypoints_total', 'waypoints_succeeded', 'waypoint_leg_s',
+            'odom_max_gap_ms', 'odom_age_max_ms', 'scan_age_max_ms')
     result = {k: summary.get(k) for k in keys}
     result.update(case=case['name'], scenario=case['scenario'], rc=rc,
                   wall_s=round(time.monotonic() - start, 2),

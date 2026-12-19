@@ -31,7 +31,7 @@ DT = 0.1
 MAX_TIME = 25.0
 ACCEL = 4.5
 DECEL = 4.5
-CORRIDOR_HALF = 1.2
+DEFAULT_OBSTACLE_CORRIDOR_HALF = 0.30
 LOOKAHEAD = 1.2
 
 
@@ -123,9 +123,12 @@ def dynamic_spec(name, speed=0.5, start=0.0):
 
 
 class SpeedEnv:
-    def __init__(self, scenario, levels=LEVELS, rng=None):
+    def __init__(self, scenario, levels=LEVELS, rng=None, obstacle_corridor_half=None):
         self.scenario = scenario
         self.levels = tuple(float(v) for v in levels)
+        self.obstacle_corridor_half = float(
+            DEFAULT_OBSTACLE_CORRIDOR_HALF if obstacle_corridor_half is None
+            else obstacle_corridor_half)
         self.rng = rng or np.random.default_rng(42)
         with tempfile.TemporaryDirectory() as tmp:
             self.world = World(scenario['scene'], Path(tmp) / 'w.sdf',
@@ -192,7 +195,7 @@ class SpeedEnv:
                 for yy in np.linspace(b, d, 5):
                     perimeter += [(xx, yy) for xx in np.linspace(a, c, 5)]
                 obstacle = corridor_obstacle_from_points(
-                    perimeter, (x, y), tangent, CORRIDOR_HALF)
+                    perimeter, (x, y), tangent, self.obstacle_corridor_half)
                 obstacle_lateral = lateral_obstacle_from_points(
                     perimeter, (x, y), tangent, max_forward=3.0)
         return SpeedFeatures(
@@ -253,9 +256,9 @@ def make_scenarios():
 
 def rule_level(feature, levels):
     core = SpeedLimiterCore(
-        levels=tuple(levels), open_clearance=1.2, narrow_clearance=0.45,
-        narrow_min_speed=0.15, obstacle_stop=1.1, obstacle_decel=3.0,
-        lat_accel=2.5, recovery_level=0.15)
+        levels=tuple(levels), open_clearance=0.6, narrow_clearance=0.42,
+        narrow_min_speed=0.30, obstacle_stop=0.9, obstacle_margin=0.4,
+        obstacle_decel=3.0, lat_accel=2.5, recovery_level=0.5)
     caps = {
         'clearance': core._clearance_cap(float(feature.clearance)),
         'obstacle': core._obstacle_cap(float(feature.obstacle_distance)),
@@ -265,10 +268,11 @@ def rule_level(feature, levels):
     return quantize_level(min(caps.values()), levels)
 
 
-def evaluate_policy(policy, scenarios, levels=LEVELS):
+def evaluate_policy(policy, scenarios, levels=LEVELS, obstacle_corridor_half=None):
     metrics = {}
     for scenario in scenarios:
-        env = SpeedEnv(scenario, levels=levels)
+        env = SpeedEnv(scenario, levels=levels,
+                       obstacle_corridor_half=obstacle_corridor_half)
         feature = env.reset()
         info = {}
         for _ in range(int(MAX_TIME / DT) + 5):
@@ -295,11 +299,14 @@ def policy_score(metrics):
     return score
 
 
-def train_one(seed, scenarios, args):
+def train_one(seed, scenarios, args, levels=LEVELS, obstacle_corridor_half=None):
+    levels = tuple(float(v) for v in levels)
     rng = np.random.default_rng(seed)
-    actions = len(LEVELS)
+    actions = len(levels)
     q = defaultdict(lambda: np.zeros(actions))
-    envs = [SpeedEnv(s, rng=rng) for s in scenarios]
+    envs = [SpeedEnv(s, levels=levels, rng=rng,
+                     obstacle_corridor_half=obstacle_corridor_half)
+            for s in scenarios]
     best_policy = {}
     best_result = {}
     best_score = -float('inf')
@@ -325,8 +332,9 @@ def train_one(seed, scenarios, args):
             q[key][action] += alpha * (target - q[key][action])
             key = next_key
         if (episode + 1) % args.eval_every == 0:
-            policy = {k: float(LEVELS[int(np.argmax(v))]) for k, v in q.items()}
-            result = evaluate_policy(policy, scenarios)
+            policy = {k: float(levels[int(np.argmax(v))]) for k, v in q.items()}
+            result = evaluate_policy(policy, scenarios, levels=levels,
+                                     obstacle_corridor_half=obstacle_corridor_half)
             score = policy_score(result)
             if score > best_score:
                 best_score = score
@@ -338,8 +346,10 @@ def train_one(seed, scenarios, args):
                     'seed': seed, 'episode': episode + 1, 'score': score,
                     'best_score': best_score, 'best_episode': best_episode,
                     'states': len(policy), 'eval': result}), flush=True)
-    policy = best_policy or {k: float(LEVELS[int(np.argmax(v))]) for k, v in q.items()}
-    result = best_result or evaluate_policy(policy, scenarios)
+    policy = best_policy or {k: float(levels[int(np.argmax(v))]) for k, v in q.items()}
+    result = best_result or evaluate_policy(
+        policy, scenarios, levels=levels,
+        obstacle_corridor_half=obstacle_corridor_half)
     return {
         'seed': seed, 'policy': policy, 'eval': result,
         'best_episode': best_episode, 'best_score': best_score,
@@ -356,12 +366,29 @@ def main():
     parser.add_argument('--alpha', type=float, default=0.15)
     parser.add_argument('--gamma', type=float, default=0.95)
     parser.add_argument('--eval-every', type=int, default=500)
+    parser.add_argument('--max-speed', type=float, default=2.0,
+                        help='highest speed level to include (m/s)')
+    parser.add_argument('--levels', default='',
+                        help='explicit comma-separated levels; overrides --max-speed')
+    parser.add_argument('--obstacle-corridor-half', type=float,
+                        default=DEFAULT_OBSTACLE_CORRIDOR_HALF,
+                        help='path corridor half-width for obstacle features (m)')
     args = parser.parse_args()
+    if args.levels.strip():
+        levels = tuple(sorted({float(x) for x in args.levels.split(',')}))
+    else:
+        if not 0.0 < args.max_speed <= float(LEVELS[-1]):
+            raise SystemExit('max-speed must be in (0, %.2f]' % LEVELS[-1])
+        levels = tuple(v for v in LEVELS if v < args.max_speed - 1e-9)
+        levels = levels + (float(args.max_speed),)
+    if len(levels) < 2 or levels[0] < 0.0 or levels[-1] <= 0.0:
+        raise SystemExit('invalid speed levels')
     scenarios = make_scenarios()
     seeds = [int(s) for s in args.seeds.split(',') if s.strip()]
     runs = []
     for seed in seeds:
-        run = train_one(seed, scenarios, args)
+        run = train_one(seed, scenarios, args, levels=levels,
+                        obstacle_corridor_half=args.obstacle_corridor_half)
         runs.append(run)
         print(json.dumps({
             'seed': seed, 'best_score': run['best_score'],
@@ -370,7 +397,7 @@ def main():
     best = max(runs, key=lambda r: r['best_score'])
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
-        'levels': list(LEVELS),
+        'levels': list(levels),
         'bins': POLICY_BINS,
         'policy': best['policy'],
         'eval': best['eval'],
@@ -390,6 +417,10 @@ def main():
             'episodes': args.episodes, 'seeds': seeds,
             'alpha': args.alpha, 'gamma': args.gamma,
             'epsilon': args.epsilon,
+            'max_speed': levels[-1],
+            'obstacle_corridor_half': args.obstacle_corridor_half,
+            'rule_open_clearance': 0.6, 'rule_narrow_clearance': 0.42,
+            'rule_narrow_min_speed': 0.30,
         },
     }, indent=2, sort_keys=True) + '\n')
     print(json.dumps({
