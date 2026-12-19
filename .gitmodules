@@ -15,7 +15,7 @@
 	url = https://github.com/SMBU-PolarBear-Robotics-Team/pb_teleop_twist_joy.git
 [submodule "pb_nav2_plugins"]
 	path = pb_nav2_plugins
-	url = https://github.com/SMBU-PolarBear-Robotics-Team/pb_nav2_plugins.git
+	url = https://github.com/Lanstic/pb_nav2_plugins_kaiwu.git
 [submodule "pointcloud_to_laserscan"]
 	path = pointcloud_to_laserscan
 	url = https://github.com/SMBU-PolarBear-Robotics-Team/pointcloud_to_laserscan.git
