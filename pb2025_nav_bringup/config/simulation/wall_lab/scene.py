@@ -29,47 +29,54 @@ def line(a, b):
 
 
 class World:
-    def __init__(self, name, file):
+    def __init__(self, name, file, dynamic=None):
         self.name = name
-        right = {'oblique': 1.35, 'outer': 4.8, 'tight': .45, 'obstacle': 2.2}.get(name, .55)
-        top = 2.80 if name in ('spin', 'inner', 'gap') else 5.4
-        bottom = (-5., -.75, 5., -.55) if name == 'obstacle' else (-5., -.75, 5., -.65)
-        self.boxes = [(-5., -.65, -4.9, 5.6), (right, -.65, right+.1, 5.6),
-                      bottom, (-5., top, 5., top+.1)]
-        self.low_boxes = []
-        if name == 'obstacle':
-            self.boxes.append((.25, 1.4, .75, 1.9))
-        elif name == 'chain_obstacle':
-            self.boxes.append((-1.9, -.35, -1.5, .25))
-        elif name == 'low':
-            self.low_boxes.append((-1.20, 1.8, -.90, 2.1, .08))
-        elif name == 'low_chain':
-            self.low_boxes.append((-1.20, 1.8, -.90, 2.1, .08))
-            self.low_boxes.append((-.95, .90, -.65, 1.25, .015))
-        if name == 'outer':
-            self.boxes.append((.55, -.65, 4.85, 1.45))
-            a = np.linspace(np.pi, np.pi/2, 36)
-            arc = np.c_[.55+.55*np.cos(a), 1.45+.55*np.sin(a)]
-            self.path = np.vstack([line((0, 0), arc[0])[:-1], arc, line(arc[-1], (3., 2.))[1:]])
-        elif name == 'chain_outer':
-            # Right turn in the bag's visible sector: west, then a 60 deg
-            # clockwise arc followed by a short straight exit.
-            a = np.linspace(-np.pi/2, -5*np.pi/6, 36)
-            arc = np.c_[-1.2+.6*np.cos(a), .6+.6*np.sin(a)]
-            self.path = np.vstack([line((0, 0), (-1.2, 0.))[:-1], arc,
-                                   line(arc[-1], (-2.32, 1.34))[1:]])
-        elif name == 'low_chain':
-            self.path = line((0, 0), (-2.8, 0.))
-        elif name == 'chain_obstacle':
-            self.path = line((0, 0), (-2.8, .8))
-        elif top == 2.80:
-            a = np.linspace(0., np.pi/2, 42)
-            arc = np.c_[-.65+.65*np.cos(a), 1.6+.65*np.sin(a)]
-            self.path = np.vstack([line((0, 0), arc[0])[:-1], arc, line(arc[-1], (-2.5, 2.25))[1:]])
-        elif name == 'oblique':
-            self.path = np.vstack([line((0, 0), (.8, 1.65))[:-1], line((.8, 1.65), (.8, 4.1))])
+        self.dynamic = dynamic
+        if name == 'open':
+            self.boxes = [(-4., -4., -3.9, 8.), (4., -4., 4.1, 8.),
+                          (-4., -4., 4., -3.9), (-4., 8., 4., 8.1)]
+            self.low_boxes = []
+            self.path = line((0, 0), (0, 4.5))
         else:
-            self.path = line((0, 0), (0, 4.2))
+            right = {'oblique': 1.35, 'outer': 4.8, 'tight': .45, 'obstacle': 2.2}.get(name, .55)
+            top = 2.80 if name in ('spin', 'inner', 'gap') else 5.4
+            bottom = (-5., -.75, 5., -.55) if name == 'obstacle' else (-5., -.75, 5., -.65)
+            self.boxes = [(-5., -.65, -4.9, 5.6), (right, -.65, right+.1, 5.6),
+                          bottom, (-5., top, 5., top+.1)]
+            self.low_boxes = []
+            if name == 'obstacle':
+                self.boxes.append((.25, 1.4, .75, 1.9))
+            elif name == 'chain_obstacle':
+                self.boxes.append((-1.9, -.35, -1.5, .25))
+            elif name == 'low':
+                self.low_boxes.append((-1.20, 1.8, -.90, 2.1, .08))
+            elif name == 'low_chain':
+                self.low_boxes.append((-1.20, 1.8, -.90, 2.1, .08))
+                self.low_boxes.append((-.95, .90, -.65, 1.25, .015))
+            if name == 'outer':
+                self.boxes.append((.55, -.65, 4.85, 1.45))
+                a = np.linspace(np.pi, np.pi/2, 36)
+                arc = np.c_[.55+.55*np.cos(a), 1.45+.55*np.sin(a)]
+                self.path = np.vstack([line((0, 0), arc[0])[:-1], arc, line(arc[-1], (3., 2.))[1:]])
+            elif name == 'chain_outer':
+                # Right turn in the bag's visible sector: west, then a 60 deg
+                # clockwise arc followed by a short straight exit.
+                a = np.linspace(-np.pi/2, -5*np.pi/6, 36)
+                arc = np.c_[-1.2+.6*np.cos(a), .6+.6*np.sin(a)]
+                self.path = np.vstack([line((0, 0), (-1.2, 0.))[:-1], arc,
+                                       line(arc[-1], (-2.32, 1.34))[1:]])
+            elif name == 'low_chain':
+                self.path = line((0, 0), (-2.8, 0.))
+            elif name == 'chain_obstacle':
+                self.path = line((0, 0), (-2.8, .8))
+            elif top == 2.80:
+                a = np.linspace(0., np.pi/2, 42)
+                arc = np.c_[-.65+.65*np.cos(a), 1.6+.65*np.sin(a)]
+                self.path = np.vstack([line((0, 0), arc[0])[:-1], arc, line(arc[-1], (-2.5, 2.25))[1:]])
+            elif name == 'oblique':
+                self.path = np.vstack([line((0, 0), (.8, 1.65))[:-1], line((.8, 1.65), (.8, 4.1))])
+            else:
+                self.path = line((0, 0), (0, 4.2))
         sdf = ET.parse(HERE/'arena.sdf')
         pose = np.fromstring(sdf.find('.//frame/pose').text, sep=' ')
         pose[2] += .15
@@ -92,7 +99,52 @@ class World:
                 ele = ET.SubElement(link, kind, name='box')
                 box = ET.SubElement(ET.SubElement(ele, 'geometry'), 'box')
                 ET.SubElement(box, 'size').text = f'{X-x} {Y-y} {h}'
+        if self.dynamic is not None:
+            cx, cy = self.dynamic_center(0.0)
+            sx, sy, h = self.dynamic['size']
+            model = ET.SubElement(sdf.find('world'), 'model', name='dyn0')
+            ET.SubElement(model, 'pose').text = f'{cx} {cy} {h/2} 0 0 0'
+            link = ET.SubElement(model, 'link', name='body')
+            ET.SubElement(link, 'gravity').text = 'false'
+            for kind in ['collision', 'visual']:
+                ele = ET.SubElement(link, kind, name='box')
+                box = ET.SubElement(ET.SubElement(ele, 'geometry'), 'box')
+                ET.SubElement(box, 'size').text = f'{sx} {sy} {h}'
         sdf.write(file)
+
+    def dynamic_center(self, t):
+        if self.dynamic is None:
+            return None
+        points = self.dynamic['waypoints']
+        if t <= points[0][0]:
+            return float(points[0][1]), float(points[0][2])
+        if t >= points[-1][0]:
+            return float(points[-1][1]), float(points[-1][2])
+        for (t0, x0, y0), (t1, x1, y1) in zip(points[:-1], points[1:]):
+            if t <= t1:
+                ratio = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
+                return float(x0 + ratio * (x1 - x0)), float(y0 + ratio * (y1 - y0))
+        return float(points[-1][1]), float(points[-1][2])
+
+    def dynamic_pose(self, t):
+        if self.dynamic is None:
+            return None
+        cx, cy = self.dynamic_center(t)
+        return cx, cy, float(self.dynamic['size'][2])
+
+    def dynamic_box(self, t):
+        if self.dynamic is None:
+            return None
+        cx, cy = self.dynamic_center(t)
+        sx, sy, h = self.dynamic['size']
+        return (cx - sx / 2.0, cy - sy / 2.0, cx + sx / 2.0, cy + sy / 2.0, float(h))
+
+    def dynamic_distance(self, x, y, t):
+        box = self.dynamic_box(t)
+        if box is None:
+            return float('inf')
+        a, b, c, d, _h = box
+        return float(np.hypot(x - np.clip(x, a, c), y - np.clip(y, b, d)))
 
     def distance(self, x, y):
         rects = self.boxes + [b[:4] for b in self.low_boxes]
@@ -104,7 +156,7 @@ class World:
         return np.select([r <= .025, r <= .4, r <= .85],
                          [254, 253, 252*np.exp(-4*(r-.4))], 0).astype('u1')
 
-    def scan(self, states, pattern, rng, degraded, noise_scale=1.0):
+    def scan(self, states, pattern, rng, degraded, noise_scale=1.0, sim_time=0.0):
         # The archived XYZ directions are already rotated by the SDK. Only
         # remove the old translation, never apply the installation rotation twice.
         dt, dx, dy, dz, lines = pattern
@@ -127,7 +179,11 @@ class World:
                 hit = (enter > 0) & (enter <= leave) & (enter < dist)
                 axis[hit] = (ty > tx)[hit]
                 dist[hit] = enter[hit]
-            for a, b, c, d, h in self.low_boxes:
+            boxes3d = [tuple(b) for b in self.low_boxes]
+            dyn_box = self.dynamic_box(sim_time)
+            if dyn_box is not None:
+                boxes3d.append(dyn_box)
+            for a, b, c, d, h in boxes3d:
                 with np.errstate(divide='ignore', invalid='ignore'):
                     def slab(origin, direction, lo, hi):
                         safe = np.where(np.abs(direction) < 1e-12,

@@ -59,6 +59,21 @@ class Checks(unittest.TestCase):
         self.assertLess(min(o.distance(*o.path.T)-.4), 0.)
         self.assertTrue(any(.25 <= a < c <= .75 and 1.4 <= b < d <= 1.9 for a, b, c, d in o.boxes))
 
+    def test_dynamic_box_intersects_scan_and_distance(self):
+        w = World('open', self.file, dynamic={
+            'waypoints': [(0.0, -3.0, 2.0), (6.0, 3.0, 2.0)],
+            'size': (0.6, 0.6, 0.9),
+        })
+        pattern = (np.zeros(50), np.zeros(50), np.ones(50),
+                   np.zeros(50), np.zeros(50))
+        states = np.zeros((11, 8))
+        (_, xyz, _), _ = w.scan(states, pattern, np.random.default_rng(4),
+                                False, 0.0, sim_time=3.0)
+        self.assertTrue(len(xyz) > 0)
+        np.testing.assert_allclose(xyz[:, 1], 1.7, atol=.03)
+        self.assertLess(w.dynamic_distance(0.0, 1.0, 3.0), 1.1)
+        self.assertGreater(w.dynamic_distance(0.0, 1.0, 0.0), 1.9)
+
     def test_cdr(self):
         data = serialize(([0, 48_000_000], [[1., 2., 3.], [4., 5., 6.]], [1, 2]), 10)
         m = deserialize_message(data, CustomMsg)
