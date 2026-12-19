@@ -13,9 +13,12 @@ from scipy.ndimage import distance_transform_edt
 
 LEVELS = (0.0, 0.15, 0.30, 0.50, 0.80, 1.20, 1.60, 2.00)
 POLICY_BINS = {
-    'clearance': (0.45, 0.6, 0.9, 1.2, 1.8),
-    'obstacle_distance': (0.75, 1.0, 1.5, 2.0, 3.0),
-    'curvature': (0.5, 1.5, 3.0),
+    'clearance': (0.4, 0.6, 0.85, 1.15, 1.5, 2.0, 2.5),
+    'obstacle_distance': (0.55, 0.8, 1.1, 1.5, 2.0, 2.6, 3.5),
+    'curvature': (0.25, 0.5, 0.9, 1.4, 2.2, 3.2),
+    'goal_distance': (0.4, 0.8, 1.3, 2.0, 2.8, 3.4),
+    'speed': (0.15, 0.4, 0.7, 1.0, 1.4, 1.7),
+    'obstacle_lateral': (0.3, 0.5, 0.8, 1.1, 1.5, 2.0),
 }
 
 
@@ -27,10 +30,15 @@ def _bin_index(value, bins):
 
 def policy_state_key(feature):
     """Discretize continuous context features for the tabular RL policy."""
-    return '{}-{}-{}'.format(
-        _bin_index(float(feature.clearance), POLICY_BINS['clearance']),
-        _bin_index(float(feature.obstacle_distance), POLICY_BINS['obstacle_distance']),
-        _bin_index(float(feature.curvature), POLICY_BINS['curvature']))
+    return '-'.join(str(_bin_index(float(getattr(feature, name)), bins))
+                    for name, bins in (
+                        ('clearance', POLICY_BINS['clearance']),
+                        ('obstacle_distance', POLICY_BINS['obstacle_distance']),
+                        ('curvature', POLICY_BINS['curvature']),
+                        ('goal_distance', POLICY_BINS['goal_distance']),
+                        ('speed', POLICY_BINS['speed']),
+                        ('obstacle_lateral', POLICY_BINS['obstacle_lateral']),
+                    ))
 
 
 def quantize_level(speed, levels=LEVELS):
@@ -48,6 +56,8 @@ class SpeedFeatures:
     recovery: bool = False
     valid: bool = True
     speed: float = 0.0
+    goal_distance: float = 99.0
+    obstacle_lateral: float = 99.0
 
 
 @dataclass
@@ -247,6 +257,26 @@ def _rotate_xy_by_quat(x, y, q):
         vx + qw * tx + (qy * tz - qz * ty),
         vy + qw * ty + (qz * tx - qx * tz),
     )
+
+
+def lateral_obstacle_from_points(points_xy, robot_xy, tangent_xy,
+                                 max_forward=3.0):
+    """Nearest lateral offset of dynamic obstacles in the forward half-plane."""
+    tx, ty = float(tangent_xy[0]), float(tangent_xy[1])
+    norm = math.hypot(tx, ty)
+    if norm <= 1e-9:
+        return float('inf')
+    tx, ty = tx / norm, ty / norm
+    rx, ry = float(robot_xy[0]), float(robot_xy[1])
+    best = float('inf')
+    for px, py in points_xy:
+        dx, dy = float(px) - rx, float(py) - ry
+        forward = dx * tx + dy * ty
+        if forward <= 1e-6 or forward > float(max_forward):
+            continue
+        lateral = abs(-dx * ty + dy * tx)
+        best = min(best, lateral)
+    return best
 
 
 def path_curvature(path_xy, distance_ahead=1.2, spacing=0.20):
@@ -455,12 +485,12 @@ def start_ros_node():
 
         def _map_scan_obstacle(self, robot_xy, tangent_map):
             if self.scan is None or self.static_blocked is None:
-                return float('inf')
+                return float('inf'), float('inf')
             try:
                 tf = self.tf_buffer.lookup_transform(
                     'map', self.scan.header.frame_id, Time())
             except Exception:
-                return float('inf')
+                return float('inf'), float('inf')
             rot = tf.transform.rotation
             origin = tf.transform.translation
             info = self.map_msg.info
@@ -492,12 +522,15 @@ def start_ros_node():
             if tangent_map is None:
                 tx, ty = _rotate_xy_by_quat(1.0, 0.0, tf.transform.rotation)
                 tangent_map = (tx, ty)
-            return corridor_obstacle_from_points(
+            distance = corridor_obstacle_from_points(
                 points, robot_xy, tangent_map, self.corridor_half_width)
+            lateral = lateral_obstacle_from_points(
+                points, robot_xy, tangent_map, max_forward=3.0)
+            return distance, lateral
 
         def _path_window(self, robot_xy):
             if self.path is None or len(self.path.poses) < 2:
-                return [], 0.0, None
+                return [], 0.0, None, 99.0
             pts = np.asarray([[p.pose.position.x, p.pose.position.y]
                               for p in self.path.poses], dtype=float)
             dist = np.hypot(pts[:, 0] - robot_xy[0], pts[:, 1] - robot_xy[1])
@@ -510,6 +543,10 @@ def start_ros_node():
                 total += step
                 if total >= self.lookahead:
                     break
+            remaining = float(np.linalg.norm(pts[idx] - np.asarray(robot_xy)))
+            if idx + 1 < len(pts):
+                remaining += float(np.linalg.norm(
+                    np.diff(pts[idx:], axis=0), axis=1).sum())
             kappa = path_curvature(ahead, self.lookahead) if len(ahead) >= 3 else 0.0
             tangent = None
             if len(ahead) >= 2:
@@ -517,7 +554,7 @@ def start_ros_node():
                 n = float(np.linalg.norm(d))
                 if n > 1e-6:
                     tangent = (float(d[0] / n), float(d[1] / n))
-            return ahead, kappa, tangent
+            return ahead, kappa, tangent, remaining
 
         def on_timer(self):
             now = time.monotonic()
@@ -539,20 +576,26 @@ def start_ros_node():
                     info = self.map_msg.info
                     origin = (info.origin.position.x, info.origin.position.y)
                     res = info.resolution
-                    ahead, kappa, tangent = self._path_window(robot_xy)
+                    ahead, kappa, tangent, remaining = self._path_window(robot_xy)
                     clearance = sample_clearance(
                         self.clearance_grid, res, origin, robot_xy[0], robot_xy[1])
                     for px, py in ahead:
                         clearance = min(clearance, sample_clearance(
                             self.clearance_grid, res, origin, px, py))
-                    obstacle = self._map_scan_obstacle(robot_xy, tangent)
+                    obstacle, obstacle_lateral = self._map_scan_obstacle(
+                        robot_xy, tangent)
+                    speed_now = math.hypot(
+                        float(self.odom.twist.twist.linear.x),
+                        float(self.odom.twist.twist.linear.y))
                     feature = SpeedFeatures(
                         clearance=clearance,
                         obstacle_distance=obstacle,
                         curvature=kappa,
                         recovery=now < self.recovery_until,
                         valid=True,
-                        speed=math.hypot(self.cmd.linear.x, self.cmd.linear.y))
+                        speed=speed_now,
+                        goal_distance=remaining,
+                        obstacle_lateral=obstacle_lateral)
             policy_level = None
             if self.policy and feature.valid:
                 policy_level = self.policy.get(policy_state_key(feature))

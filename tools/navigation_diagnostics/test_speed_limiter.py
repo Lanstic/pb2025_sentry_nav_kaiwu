@@ -9,7 +9,8 @@ sys.path.insert(0, str(TOOLS))
 
 from context_speed_limiter import (  # noqa: E402
     SpeedFeatures, SpeedLimiterCore, clearance_at, corridor_obstacle_from_points,
-    nearest_corridor_obstacle, path_curvature, policy_state_key, quantize_level,
+    lateral_obstacle_from_points, nearest_corridor_obstacle, path_curvature,
+    policy_state_key, quantize_level,
 )
 
 
@@ -110,10 +111,17 @@ def test_map_corridor_points_uses_path_tangent_and_lateral_width():
     assert abs(side - math.hypot(0.8, 1.0)) < 1e-9
 
 
+def test_lateral_obstacle_feature_uses_forward_window():
+    points = [(1.0, 5.0), (0.5, 0.3), (4.0, 0.0), (-1.0, 0.1)]
+    lateral = lateral_obstacle_from_points(points, (0.0, 0.0), (1.0, 0.0), 3.0)
+    assert abs(lateral - 0.3) < 1e-9
+
+
 def test_policy_state_and_override_level():
     feature = SpeedFeatures(clearance=2.0, obstacle_distance=float('inf'),
-                            curvature=0.2, valid=True)
-    assert policy_state_key(feature) == '5-5-0'
+                            curvature=0.2, valid=True, goal_distance=99.0,
+                            speed=0.0, obstacle_lateral=99.0)
+    assert policy_state_key(feature) == '5-7-0-6-0-6'
     core = SpeedLimiterCore(levels=(0.0, 0.15, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0),
                             upshift_hold_s=0.0)
     result = core.step(0.02, feature, policy_level=1.2)

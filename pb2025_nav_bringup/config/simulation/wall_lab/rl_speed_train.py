@@ -22,8 +22,8 @@ ROOT = HERE.parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from context_speed_limiter import (  # noqa: E402
     LEVELS, POLICY_BINS, SpeedFeatures, SpeedLimiterCore, build_clearance_grid,
-    corridor_obstacle_from_points, path_curvature, policy_state_key,
-    quantize_level, sample_clearance,
+    corridor_obstacle_from_points, lateral_obstacle_from_points, path_curvature,
+    policy_state_key, quantize_level, sample_clearance,
 )
 from scene import RADIUS, World  # noqa: E402
 
@@ -135,7 +135,33 @@ class SpeedEnv:
         self.clearance_grid = build_clearance_grid(occ, res)
         self.res = res
         self.origin = origin
+        self._precompute_features()
         self.reset()
+
+    def _precompute_features(self):
+        self.ds = 0.05
+        self.count = int(math.ceil(self.total / self.ds)) + 1
+        self.f_xy = np.zeros((self.count, 2))
+        self.f_tangent = np.zeros((self.count, 2))
+        self.f_clearance = np.zeros(self.count)
+        self.f_curvature = np.zeros(self.count)
+        for i in range(self.count):
+            s = min(self.total, i * self.ds)
+            (x, y), tangent = path_pose(self.pts, self.cum, self.total, s)
+            self.f_xy[i] = (x, y)
+            self.f_tangent[i] = tangent
+            clearance = sample_clearance(
+                self.clearance_grid, self.res, self.origin, x, y)
+            pts_ahead = ahead_points(self.pts, self.cum, self.total, s)
+            for px, py in pts_ahead:
+                clearance = min(clearance, sample_clearance(
+                    self.clearance_grid, self.res, self.origin, px, py))
+            self.f_clearance[i] = clearance
+            self.f_curvature[i] = (
+                path_curvature(pts_ahead, LOOKAHEAD) if len(pts_ahead) >= 3 else 0.0)
+
+    def _cache_index(self):
+        return max(0, min(self.count - 1, int(round(self.s / self.ds))))
 
     def reset(self):
         self.s = 0.0
@@ -151,26 +177,29 @@ class SpeedEnv:
         return self.features()
 
     def features(self):
-        (x, y), tangent = path_pose(self.pts, self.cum, self.total, self.s)
-        clearance = sample_clearance(self.clearance_grid, self.res, self.origin, x, y)
-        pts_ahead = ahead_points(self.pts, self.cum, self.total, self.s)
-        for px, py in pts_ahead:
-            clearance = min(clearance, sample_clearance(
-                self.clearance_grid, self.res, self.origin, px, py))
-        curvature = path_curvature(pts_ahead, LOOKAHEAD) if len(pts_ahead) >= 3 else 0.0
+        idx = self._cache_index()
+        x, y = self.f_xy[idx]
+        tangent = self.f_tangent[idx]
+        clearance = float(self.f_clearance[idx])
+        curvature = float(self.f_curvature[idx])
         obstacle = float('inf')
+        obstacle_lateral = float('inf')
         if self.world.dynamic is not None:
             box = self.world.dynamic_box(self.t)
             if box is not None:
                 a, b, c, d, _ = box
                 perimeter = []
-                for yy in np.linspace(b, d, 7):
-                    perimeter += [(xx, yy) for xx in np.linspace(a, c, 7)]
+                for yy in np.linspace(b, d, 5):
+                    perimeter += [(xx, yy) for xx in np.linspace(a, c, 5)]
                 obstacle = corridor_obstacle_from_points(
                     perimeter, (x, y), tangent, CORRIDOR_HALF)
-        return SpeedFeatures(clearance=clearance, obstacle_distance=obstacle,
-                             curvature=curvature, recovery=False, valid=True,
-                             speed=self.v)
+                obstacle_lateral = lateral_obstacle_from_points(
+                    perimeter, (x, y), tangent, max_forward=3.0)
+        return SpeedFeatures(
+            clearance=clearance, obstacle_distance=obstacle,
+            curvature=curvature, recovery=False, valid=True, speed=self.v,
+            goal_distance=max(0.0, self.total - self.s),
+            obstacle_lateral=obstacle_lateral)
 
     def step(self, action_index):
         target = float(self.levels[int(action_index)])
@@ -180,7 +209,8 @@ class SpeedEnv:
         self.v = max(0.0, self.v + delta)
         self.s += self.v * DT
         self.t += DT
-        (x, y), tangent = path_pose(self.pts, self.cum, self.total, self.s)
+        idx = self._cache_index()
+        x, y = self.f_xy[idx]
         static_clear = float(self.world.distance(x, y) - RADIUS)
         dynamic_clear = float('inf')
         if self.world.dynamic is not None:
@@ -265,17 +295,8 @@ def policy_score(metrics):
     return score
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--episodes', type=int, default=2000)
-    parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--epsilon', type=float, default=0.35)
-    parser.add_argument('--alpha', type=float, default=0.15)
-    parser.add_argument('--gamma', type=float, default=0.95)
-    args = parser.parse_args()
-    scenarios = make_scenarios()
-    rng = np.random.default_rng(args.seed)
+def train_one(seed, scenarios, args):
+    rng = np.random.default_rng(seed)
     actions = len(LEVELS)
     q = defaultdict(lambda: np.zeros(actions))
     envs = [SpeedEnv(s, rng=rng) for s in scenarios]
@@ -303,7 +324,7 @@ def main():
                 target += args.gamma * float(np.max(q[next_key]))
             q[key][action] += alpha * (target - q[key][action])
             key = next_key
-        if (episode + 1) % 250 == 0:
+        if (episode + 1) % args.eval_every == 0:
             policy = {k: float(LEVELS[int(np.argmax(v))]) for k, v in q.items()}
             result = evaluate_policy(policy, scenarios)
             score = policy_score(result)
@@ -312,30 +333,71 @@ def main():
                 best_policy = policy
                 best_result = result
                 best_episode = episode + 1
-            if (episode + 1) % 1000 == 0:
-                print(json.dumps({'episode': episode + 1, 'score': score,
-                                  'best_score': best_score,
-                                  'best_episode': best_episode,
-                                  'eval': result}), flush=True)
+            if (episode + 1) % (args.eval_every * 4) == 0:
+                print(json.dumps({
+                    'seed': seed, 'episode': episode + 1, 'score': score,
+                    'best_score': best_score, 'best_episode': best_episode,
+                    'states': len(policy), 'eval': result}), flush=True)
     policy = best_policy or {k: float(LEVELS[int(np.argmax(v))]) for k, v in q.items()}
     result = best_result or evaluate_policy(policy, scenarios)
+    return {
+        'seed': seed, 'policy': policy, 'eval': result,
+        'best_episode': best_episode, 'best_score': best_score,
+        'states': len(policy),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--episodes', type=int, default=20000)
+    parser.add_argument('--seeds', default='42,43,44')
+    parser.add_argument('--epsilon', type=float, default=0.35)
+    parser.add_argument('--alpha', type=float, default=0.15)
+    parser.add_argument('--gamma', type=float, default=0.95)
+    parser.add_argument('--eval-every', type=int, default=500)
+    args = parser.parse_args()
+    scenarios = make_scenarios()
+    seeds = [int(s) for s in args.seeds.split(',') if s.strip()]
+    runs = []
+    for seed in seeds:
+        run = train_one(seed, scenarios, args)
+        runs.append(run)
+        print(json.dumps({
+            'seed': seed, 'best_score': run['best_score'],
+            'best_episode': run['best_episode'], 'states': run['states'],
+            'eval': run['eval']}), flush=True)
+    best = max(runs, key=lambda r: r['best_score'])
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
         'levels': list(LEVELS),
         'bins': POLICY_BINS,
-        'policy': policy,
-        'eval': result,
-        'best_episode': best_episode,
-        'best_score': best_score,
+        'policy': best['policy'],
+        'eval': best['eval'],
+        'best_seed': best['seed'],
+        'best_episode': best['best_episode'],
+        'best_score': best['best_score'],
+        'seeds': {
+            str(run['seed']): {
+                'best_score': run['best_score'],
+                'best_episode': run['best_episode'],
+                'states': run['states'],
+                'eval': run['eval'],
+                'policy': run['policy'],
+            } for run in runs
+        },
         'training': {
-            'episodes': args.episodes, 'seed': args.seed,
+            'episodes': args.episodes, 'seeds': seeds,
             'alpha': args.alpha, 'gamma': args.gamma,
             'epsilon': args.epsilon,
         },
     }, indent=2, sort_keys=True) + '\n')
-    print(json.dumps({'out': str(args.out), 'states': len(policy),
-                      'best_episode': best_episode, 'best_score': best_score,
-                      'eval': result}, indent=2), flush=True)
+    print(json.dumps({
+        'out': str(args.out), 'best_seed': best['seed'],
+        'best_episode': best['best_episode'], 'best_score': best['best_score'],
+        'states': len(best['policy']), 'eval': best['eval'],
+        'seed_scores': {run['seed']: run['best_score'] for run in runs},
+    }, indent=2), flush=True)
 
 
 if __name__ == '__main__':
