@@ -129,7 +129,9 @@ def select_mppi_params(context, config_dir):
                     "--y", "-0.14911038120197",
                     "--z", "0.32979172356305",
                     "--roll", "0.78539816339745",
-                    "--pitch", "0.0",
+                    # Static wall calibration 2026-12-20: +3.1848 deg pitch
+                    # after the +45 deg roll (MID360S fixed reference).
+                    "--pitch", "0.0555858891379824",
                     "--yaw", "0.0",
                     "--frame-id", scan_params["robot_base_frame"],
                     "--child-frame-id", "t100_link",
