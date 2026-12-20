@@ -331,8 +331,7 @@ def test_unseen_state_uses_nearest_q_rows_without_rule_quantization():
 
 def test_continuous_hard_caps_and_restart_after_invalid_input():
     for constrained in (SpeedFeatures(clearance=.4), SpeedFeatures(curvature=16.),
-                        SpeedFeatures(recovery=True), SpeedFeatures(obstacle_distance=.3),
-                        SpeedFeatures(recovery=True, obstacle_distance=.3)):
+                        SpeedFeatures(obstacle_distance=.3)):
         core = SpeedLimiterCore(levels=(0., .5, 1.2), continuous=True, jerk_limit=8.,
                                 accel_rate=4., decel_rate=4.)
         for j in range(24):
@@ -389,3 +388,23 @@ def test_lateral_warning_envelope_slows_for_crossing_obstacle():
     assert 0.0 < r_near['caps']['lateral'] < 1.20
     assert r_stop['caps']['lateral'] == 0.0
     assert r_stop['target_speed'] == 0.0
+
+
+def test_continuous_recovery_ignores_policy_and_proximity_caps():
+    core = SpeedLimiterCore(levels=(0., .5, .8, 1.2), continuous=True,
+                            jerk_limit=8., accel_rate=4., decel_rate=4.,
+                            recovery_level=.8, obstacle_stop=.5,
+                            lateral_warn_range=.8, lateral_stop_clear=.35)
+    # Start from rest with policy asking zero and a close lateral/path obstacle.
+    rec = SpeedFeatures(recovery=True, obstacle_distance=.2, obstacle_lateral=.2,
+                        clearance=.4, curvature=8.0, valid=True)
+    out = None
+    for i in range(20):
+        out = core.step(i * .05, rec, policy_target=0.0)
+    assert out['reason'] == 'recovery'
+    assert out['target_speed'] == .8
+    assert abs(out['output_limit'] - .8) < 1e-9
+    # Without recovery the same geometry still stops.
+    normal = SpeedFeatures(valid=True, obstacle_distance=.2)
+    stopped = core.step(1.05, normal, policy_target=1.2)
+    assert stopped['output_limit'] == 0.0

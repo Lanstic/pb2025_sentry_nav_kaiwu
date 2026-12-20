@@ -43,7 +43,7 @@ controller_server:
       # Escape inflation proactively when inside an inflated zone (cost >=130), before
       # MPPI rolls all trajectories into inscribed cells.
       proactive_escape_cost: 130.0
-      proactive_escape_speed: 0.4
+      proactive_escape_speed: 0.8
       proactive_escape_free_threshold: 10.0
       proactive_escape_cost_weight: 2.0
       proactive_escape_lookahead: 0.15

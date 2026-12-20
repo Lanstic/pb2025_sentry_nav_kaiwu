@@ -77,7 +77,7 @@ def config(share, mode='slam'):
             and controller['progress_checker']['movement_time_allowance'] == 4.0
             and follow.get('proactive_escape_cost') == 130.0
             and follow.get('proactive_escape_free_threshold') == 10.0
-            and follow.get('proactive_escape_speed') == .4,
+            and follow.get('proactive_escape_speed') == .8,
             'MPPI 或到点配置不匹配')
     planner = merged['planner_server']['ros__parameters']['GridBased']
     grid = merged['global_costmap']['global_costmap']['ros__parameters']

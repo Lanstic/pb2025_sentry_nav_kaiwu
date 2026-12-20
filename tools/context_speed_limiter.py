@@ -259,10 +259,12 @@ class SpeedLimiterCore:
         # Preserve the legacy recovery bypass only for discrete mode.
         # Continuous targets must respect all four safety ceilings immediately.
         caps = {
-            'clearance': self._clearance_cap(float(feature.clearance)),
-            'obstacle': (float('inf') if feature.recovery and not self.continuous else
+            'clearance': (float('inf') if feature.recovery and self.continuous else
+                          self._clearance_cap(float(feature.clearance))),
+            'obstacle': (float('inf') if feature.recovery else
                          self._obstacle_cap(float(feature.obstacle_distance))),
-            'curve': self._curve_cap(float(feature.curvature)),
+            'curve': (float('inf') if feature.recovery and self.continuous else
+                      self._curve_cap(float(feature.curvature))),
             'recovery': self.recovery_level if feature.recovery else float(self.levels[-1]),
         }
         if self.lateral_warn_range > 0.0:
@@ -271,10 +273,22 @@ class SpeedLimiterCore:
         cap = min(caps.values())
 
         if self.continuous:
-            desired = float(policy_target) if policy_target is not None else 0.0
-            if not math.isfinite(desired):
-                desired = 0.0
-            target = max(0.0, min(desired, float(cap), float(self.levels[-1])))
+            if feature.recovery:
+                # Recovery/escape commands are already collision-checked by
+                # GoalApproachController / BackUpFreeSpace.  Do not let the RL
+                # policy or proximity ceilings turn a decisive escape into a
+                # crawl: use the configured recovery speed directly.
+                target = max(0.0, min(float(self.recovery_level),
+                                      float(self.levels[-1])))
+                caps['recovery'] = target
+                cap = target
+                reason = 'recovery'
+            else:
+                desired = float(policy_target) if policy_target is not None else 0.0
+                if not math.isfinite(desired):
+                    desired = 0.0
+                target = max(0.0, min(desired, float(cap), float(self.levels[-1])))
+                reason = min(caps, key=caps.get) if cap < desired else 'policy'
             self.target_level = target
             delta = target - self.output_limit
             if self.jerk_limit > 0.0 and dt > 0.0:
@@ -289,7 +303,6 @@ class SpeedLimiterCore:
             if self.output_limit >= cap or self.output_limit <= 0.0:
                 self.output_limit = max(0.0, min(self.output_limit, cap))
                 self._output_accel = 0.0
-            reason = min(caps, key=caps.get) if cap < desired else 'policy'
             return {
                 'selected_level': quantize_level(target, self.levels),
                 'target_speed': target,
@@ -596,6 +609,7 @@ def start_ros_node():
             self.declare_parameter('obstacle_cloud_topic', '/terrain_map')
             self.declare_parameter('near_cloud_topic', '/near_obstacle_cloud')
             self.declare_parameter('near_timeout', 0.5)
+            self.declare_parameter('min_obstacle_radius', 0.0)
             self.declare_parameter('min_obstacle_height', 0.10)
             self.declare_parameter('max_obstacle_height', 2.0)
             self.declare_parameter('map_timeout', 2.0)
@@ -654,6 +668,7 @@ def start_ros_node():
             self.near_cloud = None
             self.near_cloud_t = None
             self.near_timeout = float(p('near_timeout').value)
+            self.min_obstacle_radius = max(0.0, float(p('min_obstacle_radius').value))
             self.odom = None
             self.odom_t = None
             self.path = None
@@ -838,6 +853,12 @@ def start_ros_node():
             if not parts:
                 return float('inf'), float('inf')
             points = np.vstack(parts)
+            if self.min_obstacle_radius > 0.0:
+                rr = np.hypot(points[:, 0] - robot_xy[0],
+                              points[:, 1] - robot_xy[1])
+                points = points[rr > self.min_obstacle_radius]
+                if len(points) == 0:
+                    return float('inf'), float('inf')
             if tangent_map is None and last_q is not None:
                 tx, ty = _rotate_xy_by_quat(1.0, 0.0, last_q)
                 tangent_map = (tx, ty)
@@ -931,7 +952,9 @@ def start_ros_node():
                         valid=True,
                         speed=speed_now,
                         goal_distance=remaining,
-                        obstacle_lateral=obstacle_lateral)
+                        obstacle_lateral=(obstacle_lateral
+                                          if self.core.lateral_warn_range > 0.0
+                                          else 99.0))
             policy_level = None
             policy_target = None
             policy_key = None
