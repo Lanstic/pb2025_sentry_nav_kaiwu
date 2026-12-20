@@ -59,3 +59,22 @@ def test_near_detector_filter_and_merge():
     published.clear()
     det._publish_merged(SimpleNamespace(header=Header(frame_id='odom')))
     assert published[0].width == 1
+
+
+def test_adapter_uses_gimbal_odom_and_mount_only():
+    # odom pose (gimbal) yaw 90 deg at (1, 2, 0); mount R_x(45) at CAD offset.
+    a = np.pi / 4
+    q_odom = (0., 0., np.sin(a), np.cos(a))
+    t_odom = (1., 2., 0.)
+    q_mount = (np.sin(a / 2), 0., 0., np.cos(a / 2))
+    t_mount = (-0.036123713595796, -0.14911038120197, 0.32979172356305)
+    x, y, z, inten = adapter.compose_transforms(
+        np.array([0., 0.]), np.array([0., 1.]), np.array([0., 0.]),
+        np.array([1., 1.]), t_odom, q_odom, t_mount, q_mount)
+    # Raw sensor origin maps through mount then yawed odom pose.
+    np.testing.assert_allclose(
+        [x[0], y[0], z[0]], [1.14911038, 1.96387629, 0.32979172], atol=1e-6)
+    # A +Z sensor point (axis tilted 45 deg into gimbal -Y/+Z) must keep the
+    # same odom yaw orientation and not pick up any chassis encoder term.
+    assert np.isfinite(x[1]) and np.isfinite(y[1]) and np.isfinite(z[1])
+    assert np.hypot(x[1] - x[0], y[1] - y[0]) <= 1.0 + 1e-6

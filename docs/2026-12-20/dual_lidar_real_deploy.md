@@ -17,12 +17,17 @@
   - parent `gimbal_yaw`，child `t100_link`
   - xyz `[-0.0361237, -0.1491104, 0.3297917] m`
   - rpy `[0.78539816339745, 0, 0] rad`（绕 X +45°）
+- T100 点云转换**不经过** `odom -> base_footprint -> gimbal_yaw` 编码器 TF 链，
+  而是直接使用 Point-LIO 的云台位姿 `/lidar_odometry`（`odom -> front_mid360`）
+  与静态外参 `front_mid360 -> t100_link` 复合。这样底盘自转时两雷达配准只依赖
+  刚性安装外参，不受 `sensor_scan_generation` 的 40 ms 关节回退影响。
 
 ## 导航接入
 
 ```text
 T100 driver /t100/points (t100_link, 10 Hz)
-  -> t100_cloud_adapter.py  (TF -> odom, <=3.5 m, 高度 0.05–1.8 m, 0.08 m 体素)
+  -> t100_cloud_adapter.py  (/lidar_odometry 云台位姿 + 静态外参 -> odom,
+                             <=3.5 m, 高度 0.05–1.8 m, 0.08 m 体素)
   -> /t100/cloud_odom
   -> near_obstacle_detector.py (MID /cloud_no_self + T100 extra_topic 合并)
   -> /near_obstacle_cloud

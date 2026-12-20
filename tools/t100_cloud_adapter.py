@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Transform the T100 point cloud into the odom frame for the obstacle pipeline.
 
-The T100 driver publishes raw sensor-frame PointCloud2 (`/t100/points`).  The
-mount transform (`gimbal_yaw -> t100_link`) and the encoded gimbal pose come
-from TF.  Output `/t100/cloud_odom` is limited to the near field, height-gated
-and voxel-downsampled before the near obstacle detector consumes it.  Point-LIO
-/ small_gicp stay on the MID360S-only topics and are not fed T100 data.
+The T100 driver publishes raw sensor-frame PointCloud2 (`/t100/points`).  Both
+lidars are rigidly mounted on the gimbal, so the T100-to-odom transform must
+only use the Point-LIO gimbal pose (`/lidar_odometry`, odom -> front_mid360)
+and the static CAD mount (`front_mid360 -> t100_link`).  It deliberately does
+not use the Nav2 TF chain odom -> base_footprint -> gimbal_yaw, whose encoder
+joint can be 40 ms stale during chassis spin.  Output `/t100/cloud_odom` is
+limited to the near field, height-gated and voxel-downsampled before the near
+obstacle detector consumes it.  Point-LIO / small_gicp stay on MID360S-only
+topics and are not fed T100 data.
 """
-import math
-
 import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Header
 import tf2_ros
@@ -53,10 +56,20 @@ def rotate_by_quaternion(x, y, z, qx, qy, qz, qw):
 
 
 def transform_cloud(x, y, z, intensity, translation, rotation):
-    q = (rotation.x, rotation.y, rotation.z, rotation.w)
+    if hasattr(rotation, 'x'):
+        q = (rotation.x, rotation.y, rotation.z, rotation.w)
+    else:
+        q = tuple(rotation)
     rx, ry, rz = rotate_by_quaternion(x, y, z, *q)
     tx, ty, tz = translation
     return rx + tx, ry + ty, rz + tz, intensity
+
+
+def compose_transforms(x, y, z, intensity, first_t, first_q, second_t, second_q):
+    """Apply second transform then first transform (first_T * second_T)."""
+    x, y, z, intensity = transform_cloud(
+        x, y, z, intensity, second_t, second_q)
+    return transform_cloud(x, y, z, intensity, first_t, first_q)
 
 
 def voxel_downsample(x, y, z, intensity, voxel_size):
@@ -98,8 +111,10 @@ class T100CloudAdapter(Node):
         super().__init__('t100_cloud_adapter')
         self.declare_parameter('input_topic', '/t100/points')
         self.declare_parameter('output_topic', '/t100/cloud_odom')
+        self.declare_parameter('odometry_topic', '/lidar_odometry')
+        self.declare_parameter('odometry_child_frame', 'front_mid360')
+        self.declare_parameter('t100_frame', 't100_link')
         self.declare_parameter('target_frame', 'odom')
-        self.declare_parameter('base_frame', 'base_footprint')
         self.declare_parameter('max_range', 3.5)
         self.declare_parameter('min_height', 0.05)
         self.declare_parameter('max_height', 1.8)
@@ -107,8 +122,10 @@ class T100CloudAdapter(Node):
 
         self.input_topic = str(self.get_parameter('input_topic').value)
         self.output_topic = str(self.get_parameter('output_topic').value)
+        self.odometry_topic = str(self.get_parameter('odometry_topic').value)
+        self.odometry_child_frame = str(self.get_parameter('odometry_child_frame').value)
+        self.t100_frame = str(self.get_parameter('t100_frame').value)
         self.target_frame = str(self.get_parameter('target_frame').value)
-        self.base_frame = str(self.get_parameter('base_frame').value)
         self.max_range = float(self.get_parameter('max_range').value)
         self.min_height = float(self.get_parameter('min_height').value)
         self.max_height = float(self.get_parameter('max_height').value)
@@ -116,51 +133,67 @@ class T100CloudAdapter(Node):
 
         qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT,
                          history=HistoryPolicy.KEEP_LAST)
+        odom_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
         self.pub = self.create_publisher(PointCloud2, self.output_topic, qos)
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.sub = self.create_subscription(PointCloud2, self.input_topic, self.on_cloud, qos)
+        self.odom_sub = self.create_subscription(
+            Odometry, self.odometry_topic, self.on_odometry, odom_qos)
+        self.odom_pose = None
+        self.mount = None
         self._last_warn = 0.0
         self.get_logger().info(
-            't100-cloud-adapter: %s -> %s (%s), r<=%.1fm h=[%.2f,%.2f] voxel %.2fm'
+            't100-cloud-adapter: %s -> %s (%s), odom=%s child=%s t100=%s, '
+            'r<=%.1fm h=[%.2f,%.2f] voxel %.2fm'
             % (self.input_topic, self.output_topic, self.target_frame,
+               self.odometry_topic, self.odometry_child_frame, self.t100_frame,
                self.max_range, self.min_height, self.max_height, self.voxel_size))
 
-    def _lookup(self, parent, child, stamp):
+    def on_odometry(self, msg):
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self.odom_pose = ((float(p.x), float(p.y), float(p.z)),
+                          (float(q.x), float(q.y), float(q.z), float(q.w)))
+
+    def _mount_transform(self):
+        if self.mount is not None:
+            return self.mount
         try:
-            return self.tf_buffer.lookup_transform(parent, child, stamp)
+            tf = self.tf_buffer.lookup_transform(
+                self.odometry_child_frame, self.t100_frame, rclpy.time.Time())
         except Exception:
-            try:
-                return self.tf_buffer.lookup_transform(
-                    parent, child, rclpy.time.Time())
-            except Exception:
-                return None
+            return None
+        t = tf.transform.translation
+        q = tf.transform.rotation
+        self.mount = ((float(t.x), float(t.y), float(t.z)),
+                      (float(q.x), float(q.y), float(q.z), float(q.w)))
+        return self.mount
 
     def on_cloud(self, msg):
         decoded = decode_pointcloud(msg)
         if decoded is None:
             return
         x, y, z, intensity = decoded
-        frame = msg.header.frame_id or 't100_link'
-        tf = self._lookup(self.target_frame, frame, msg.header.stamp)
-        base = self._lookup(self.target_frame, self.base_frame, msg.header.stamp)
-        if tf is None or base is None:
+        mount = self._mount_transform()
+        if self.odom_pose is None or mount is None:
             now = self.get_clock().now().nanoseconds * 1e-9
             if now - self._last_warn > 2.0:
                 self._last_warn = now
                 self.get_logger().warning(
-                    'TF %s->%s or %s->%s not ready, dropping T100 frame'
-                    % (self.target_frame, frame, self.target_frame, self.base_frame))
+                    'gimbal odom (%s) or static %s->%s not ready, dropping T100 frame'
+                    % (self.odometry_topic, self.odometry_child_frame, self.t100_frame))
             return
-        t = tf.transform.translation
-        q = tf.transform.rotation
-        mx, my, mz, intensity = transform_cloud(
-            x, y, z, intensity, (t.x, t.y, t.z), q)
-        b = base.transform.translation
-        dx = mx - b.x
-        dy = my - b.y
+        odom_t, odom_q = self.odom_pose
+        mount_t, mount_q = mount
+        # odom <- front_mid360/gimbal (Point-LIO) times front/gimbal <- t100_link.
+        mx, my, mz, intensity = compose_transforms(
+            x, y, z, intensity, odom_t, odom_q, mount_t, mount_q)
+        b = odom_t
+        dx = mx - b[0]
+        dy = my - b[1]
         r2 = dx * dx + dy * dy
-        height = mz - b.z
+        height = mz - b[2]
         keep = ((r2 <= self.max_range * self.max_range) &
                 (height >= self.min_height) & (height <= self.max_height))
         if keep.any():
