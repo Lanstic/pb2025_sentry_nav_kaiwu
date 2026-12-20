@@ -44,10 +44,25 @@ def decode_xyz(msg):
     return x, y, z
 
 
+def _voxel_keys(x, y, z, voxel_size):
+    """Pack quantized 3D voxel coordinates into one int64 for fast unique()."""
+    step = float(voxel_size)
+    ix = np.floor(x / step).astype(np.int64)
+    iy = np.floor(y / step).astype(np.int64)
+    iz = np.floor(z / step).astype(np.int64)
+    bias = 1 << 20
+    # Clamp to 21 signed bits per axis; point clouds are local (metres).
+    ix = np.clip(ix, -bias, bias - 1) + bias
+    iy = np.clip(iy, -bias, bias - 1) + bias
+    iz = np.clip(iz, -bias, bias - 1) + bias
+    return (ix.astype(np.uint64) << np.uint64(42)) | \
+        (iy.astype(np.uint64) << np.uint64(21)) | iz.astype(np.uint64)
+
+
 def voxel_downsample(px, py, pz, ph, voxel_size):
     if voxel_size > 0.0 and len(px):
-        keys = np.floor(np.column_stack((px, py, pz)) / voxel_size).astype(np.int64)
-        _, idx = np.unique(keys, axis=0, return_index=True)
+        keys = _voxel_keys(px, py, pz, voxel_size)
+        _, idx = np.unique(keys, return_index=True)
         px, py, pz, ph = px[idx], py[idx], pz[idx], ph[idx]
     return px, py, pz, ph
 

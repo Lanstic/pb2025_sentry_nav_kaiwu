@@ -43,18 +43,20 @@ def ground_mask(x, y, z):
     outer = (r2 > 2.**2) & (r2 <= 3.2**2) & (np.abs(z) < .025)
     if outer.any():
         # Extend support without changing the near-field plane or its masking.
-        corridor = _fit_ground(x, y, z, r2, 3.2)
+        # Only the outer returns need classification here; refitting the near
+        # candidates again wasted roughly half of the per-frame CPU budget.
+        corridor = _fit_ground(x, y, z, r2, 3.2, only_mask=outer)
         near[outer] = corridor[outer]
     return near
 
 
-def _fit_ground(x, y, z, r2, radius):
+def _fit_ground(x, y, z, r2, radius, only_mask=None):
     result = np.zeros(z.shape, dtype=bool)
-    candidates = np.flatnonzero((r2 > .5**2) & (r2 <= radius**2) & (np.abs(z) < .025))
-    if len(candidates) < 20:
+    fit_idx = np.flatnonzero((r2 > .5**2) & (r2 <= radius**2) & (np.abs(z) < .025))
+    if len(fit_idx) < 20:
         return result
     # Bound the fit and the neighbourhood search even on dense scans.
-    sample = candidates[::max(1, (len(candidates)+255)//256)]
+    sample = fit_idx[::max(1, (len(fit_idx)+255)//256)]
     xy = np.column_stack((x[sample], y[sample])).astype(float)
     # A single plane underestimates the floor near the scanner. Fit one
     # bounded radial term only when both near and far ranges are observed.
@@ -79,10 +81,17 @@ def _fit_ground(x, y, z, r2, radius):
     anchors = xy[support]
     if np.linalg.eigvalsh(np.cov(anchors.T))[0] < .015:
         return result
-    for start in range(0, len(candidates), 256):
-        idx = candidates[start:start+256]
-        nearby = ((x[idx, None] - anchors[:, 0])**2 +
-                  (y[idx, None] - anchors[:, 1])**2 <= .40**2)
+    ax = anchors[:, 0]
+    ay = anchors[:, 1]
+    if only_mask is None:
+        target_idx = fit_idx
+    else:
+        target_idx = fit_idx[only_mask[fit_idx]]
+    if len(target_idx) == 0:
+        return result
+    for start in range(0, len(target_idx), 256):
+        idx = target_idx[start:start+256]
+        nearby = ((x[idx, None] - ax)**2 + (y[idx, None] - ay)**2 <= .40**2)
         residual = z[idx] - (plane[0]*x[idx] + plane[1]*y[idx] + plane[2] +
                              plane[3]*np.maximum(0., 1.15 - np.sqrt(r2[idx])))
         result[idx] = (nearby.sum(axis=1) >= 3) & (np.abs(residual) <= .014)
@@ -92,16 +101,20 @@ def _fit_ground(x, y, z, r2, radius):
     if len(low) > 1024:
         return np.zeros_like(result)
     possible = np.flatnonzero(result)
+    if len(possible) == 0:
+        return result
+    lx = x[low]
+    ly = y[low]
+    lz = z[low]
     for start in range(0, len(possible), 128):
         idx = possible[start:start+128]
-        close = ((x[idx, None] - x[low])**2 + (y[idx, None] - y[low])**2 <= .045**2)
-        upper = (z[idx, None] - z[low]) >= .009
+        close = ((x[idx, None] - lx)**2 + (y[idx, None] - ly)**2 <= .045**2)
+        upper = (z[idx, None] - lz) >= .009
         # A compact top can occlude the floor completely and bias the fit.
         # Keep dense patches even without a lower return at the same xy.
         result[idx] &= close.sum(axis=1) < 3
         result[idx] &= ~np.any(close & upper, axis=1)
     return result
-
 
 class SelfFilter(Node):
     def __init__(self):

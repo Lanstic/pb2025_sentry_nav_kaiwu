@@ -75,8 +75,18 @@ def compose_transforms(x, y, z, intensity, first_t, first_q, second_t, second_q)
 def voxel_downsample(x, y, z, intensity, voxel_size):
     if voxel_size <= 0.0 or len(x) == 0:
         return x, y, z, intensity
-    keys = np.floor(np.column_stack((x, y, z)) / voxel_size).astype(np.int64)
-    _, idx = np.unique(keys, axis=0, return_index=True)
+    step = float(voxel_size)
+    ix = np.floor(x / step).astype(np.int64)
+    iy = np.floor(y / step).astype(np.int64)
+    iz = np.floor(z / step).astype(np.int64)
+    bias = 1 << 20
+    ix = np.clip(ix, -bias, bias - 1) + bias
+    iy = np.clip(iy, -bias, bias - 1) + bias
+    iz = np.clip(iz, -bias, bias - 1) + bias
+    keys = ((ix.astype(np.uint64) << np.uint64(42)) |
+            (iy.astype(np.uint64) << np.uint64(21)) |
+            iz.astype(np.uint64))
+    _, idx = np.unique(keys, return_index=True)
     return x[idx], y[idx], z[idx], intensity[idx]
 
 
@@ -186,6 +196,16 @@ class T100CloudAdapter(Node):
             return
         odom_t, odom_q = self.odom_pose
         mount_t, mount_q = mount
+        # Cheap sensor-frame radius prefilter: anything farther than the task
+        # radius plus the mount offset cannot enter the near-field output.
+        # Skipping far T100 returns before the rotations saves significant CPU
+        # on 17k-point frames.
+        sensor_limit = self.max_range + 0.5
+        near_sensor = (x * x + y * y + z * z) <= sensor_limit * sensor_limit
+        if near_sensor.any():
+            x, y, z, intensity = x[near_sensor], y[near_sensor], z[near_sensor], intensity[near_sensor]
+        else:
+            x = y = z = intensity = np.empty(0, dtype=np.float32)
         # odom <- front_mid360/gimbal (Point-LIO) times front/gimbal <- t100_link.
         mx, my, mz, intensity = compose_transforms(
             x, y, z, intensity, odom_t, odom_q, mount_t, mount_q)

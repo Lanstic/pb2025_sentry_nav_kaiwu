@@ -667,6 +667,7 @@ def start_ros_node():
             self.obstacle_cloud_t = None
             self.near_cloud = None
             self.near_cloud_t = None
+            self._cloud_cache = {}
             self.near_timeout = float(p('near_timeout').value)
             self.min_obstacle_radius = max(0.0, float(p('min_obstacle_radius').value))
             self.odom = None
@@ -794,13 +795,22 @@ def start_ros_node():
         def _cloud_points_map(self, cloud):
             if cloud is None or self.map_msg is None or self.static_blocked_dilated is None:
                 return None, None
-            decoded = pointcloud_xy_intensity(cloud)
-            if decoded is None:
-                return None, None
-            x, y, z, intensity = decoded
-            points_xy = terrain_obstacle_points(
-                x, y, z, intensity, self.min_obstacle_height,
-                self.max_obstacle_height)
+            key = id(cloud)
+            cached = self._cloud_cache.get(key)
+            if cached is not None and cached[0] is cloud:
+                points_xy = cached[1]
+            else:
+                decoded = pointcloud_xy_intensity(cloud)
+                if decoded is None:
+                    return None, None
+                x, y, z, intensity = decoded
+                points_xy = terrain_obstacle_points(
+                    x, y, z, intensity, self.min_obstacle_height,
+                    self.max_obstacle_height)
+                # Only keep the most recent few message objects to bound memory.
+                if len(self._cloud_cache) > 6:
+                    self._cloud_cache.clear()
+                self._cloud_cache[key] = (cloud, points_xy)
             if len(points_xy) == 0:
                 return None, None
             try:
@@ -925,6 +935,41 @@ def start_ros_node():
                            now - self.obstacle_cloud_t <= self.terrain_timeout)
             odom_fresh = (self.odom is not None and
                           now - self.odom_t <= self.odom_timeout)
+            # When the controller has no active motion command, skip the
+            # expensive cloud decoding / corridor search.  Publishing zero
+            # and refreshing the stale-state machine keeps the idle navigation
+            # stack well below its CPU budget on the Jetson.
+            cmd_active = False
+            if cmd_fresh:
+                cmd_active = (math.hypot(float(self.cmd.linear.x),
+                                        float(self.cmd.linear.y)) > 1e-4 or
+                              abs(float(self.cmd.angular.z)) > 1e-4)
+            if not cmd_active:
+                decision = self.core.step(now, SpeedFeatures(valid=False))
+                out = Twist()
+                self.pub.publish(out)
+                if now - self.last_log >= self.log_period:
+                    self.last_log = now
+                    payload = {
+                        'selected_level': decision['selected_level'],
+                        'target_speed': decision['target_speed'],
+                        'output_limit': decision['output_limit'],
+                        'policy_target': None,
+                        'policy_source': None,
+                        'reason': decision['reason'],
+                        'valid': False,
+                        'clearance': 99.0,
+                        'obstacle_distance': 99.0,
+                        'obstacle_lateral': 99.0,
+                        'curvature': 0.0,
+                        'goal_distance': 99.0,
+                        'speed': 0.0,
+                        'recovery': False,
+                        'policy_key': None,
+                        'cmd_speed': 0.0,
+                    }
+                    self.get_logger().info(json.dumps(payload))
+                return
             feature = SpeedFeatures(valid=False)
             if cmd_fresh and map_fresh and cloud_fresh and odom_fresh:
                 robot_xy = self._robot_pose_map()
