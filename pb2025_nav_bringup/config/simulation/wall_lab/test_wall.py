@@ -156,3 +156,14 @@ class Checks(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_speed_jump_metrics_include_start_and_stop(tmp_path):
+    from speed_eval import speed_jump_metrics
+    path = tmp_path / 'trace.csv'
+    path.write_text('cmd_lim_speed\n0\n0.1\n0.3\n0\n')
+    result = speed_jump_metrics(path)
+    assert result['cmd_lim_samples'] == 4
+    assert result['cmd_lim_jumps_gt_0p1'] == 2
+    assert np.isclose(result['cmd_lim_jump_p95_mps'], .2)
+    assert result['cmd_lim_jump_max_mps'] == .3

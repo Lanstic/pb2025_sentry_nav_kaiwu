@@ -9,6 +9,7 @@ Inherit the built ROS/Gazebo environment from the caller:
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,19 @@ DEFAULT_ARGS = [
     '--slam-min-travel', '0', '--slam-min-heading', '0', '--seed', '42',
     '--bag', str(BAG),
 ]
+
+
+def speed_jump_metrics(trace_file):
+    """Adjacent sample differences, including startup and stop, P95 rounded down."""
+    with trace_file.open(newline='') as stream:
+        values = [float(r['cmd_lim_speed']) for r in csv.DictReader(stream)]
+    jumps = sorted(abs(b - a) for a, b in zip(values, values[1:]))
+    return {
+        'cmd_lim_samples': len(values),
+        'cmd_lim_jump_p95_mps': jumps[95 * (len(jumps) - 1) // 100] if jumps else None,
+        'cmd_lim_jump_max_mps': jumps[-1] if jumps else None,
+        'cmd_lim_jumps_gt_0p1': sum(d > .1 for d in jumps),
+    }
 
 
 def run_case(case, base_out, base_domain, timeout):
@@ -94,6 +108,8 @@ def run_case(case, base_out, base_domain, timeout):
             'waypoints_total', 'waypoints_succeeded', 'waypoint_leg_s',
             'odom_max_gap_ms', 'odom_age_max_ms', 'scan_age_max_ms')
     result = {k: summary.get(k) for k in keys}
+    if summary and (out / 'trace.csv').is_file():
+        result.update(speed_jump_metrics(out / 'trace.csv'))
     result.update(case=case['name'], scenario=case['scenario'], rc=rc,
                   wall_s=round(time.monotonic() - start, 2),
                   used_args=case.get('args', []),

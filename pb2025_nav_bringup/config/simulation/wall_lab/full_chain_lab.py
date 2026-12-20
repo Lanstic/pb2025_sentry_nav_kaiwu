@@ -838,6 +838,12 @@ def launch_nodes(opt, params_file, out):
         '-p', f'robot_radius:={opt.self_filter_radius}',
         '-p', f'filter_ground:={"true" if opt.self_filter_ground else "false"}',
         '-p', 'z_min:=0.0', '-p', 'z_max:=1.0', '-p', 'map_frame:=odom'])
+    if getattr(opt, 'near_detector', False):
+        spawn('near_detector', [
+            sys.executable, str(ROOT / 'tools/near_obstacle_detector.py'), '--ros-args',
+            '-r', '__node:=near_obstacle_detector',
+            '-p', 'input_topic:=/cloud_no_self',
+            '-p', 'output_topic:=/near_obstacle_cloud'])
     if getattr(opt, 'terrain_layer', False):
         spawn('terrain_analysis', [
             ros_exe('terrain_analysis', 'terrainAnalysis'),
@@ -890,6 +896,8 @@ def launch_nodes(opt, params_file, out):
             ('corridor_half_width', 'speed_corridor_half'),
             ('obstacle_corridor_half_width', 'speed_obstacle_corridor_half'),
             ('lookahead', 'speed_lookahead'),
+            ('lateral_warn_range', 'speed_lateral_warn_range'),
+            ('lateral_stop_clear', 'speed_lateral_stop_clear'),
         )
         for param, attr in tunables:
             limiter_args += ['-p', f'{param}:={float(getattr(opt, attr)):.6f}']
@@ -1282,7 +1290,8 @@ def run(opt):
     os.environ['ROS_LOG_DIR'] = str(out / 'roslog')
     world_file = out / 'world.sdf'
     dynamic = make_dynamic(opt)
-    world = World(opt.scene, world_file, dynamic=dynamic)
+    world = World(opt.scene, world_file, dynamic=dynamic,
+                  lidar_pitch_offset=getattr(opt, 'lidar_pitch_offset', 0.0))
     opt.out_scene = str(world_file)
     path = world.path
     localization_map = getattr(opt, 'localization_map', None)
@@ -1464,6 +1473,11 @@ if __name__ == '__main__':
                     help='static obstacle center x for --dynamic-scenario trap')
     ap.add_argument('--dynamic-speed', type=float, default=0.6)
     ap.add_argument('--dynamic-start', type=float, default=1.5)
+    ap.add_argument('--lidar-pitch-offset', type=float, default=0.0,
+                    help='additional single-lidar pitch in degrees (negative tilts downward)')
+    ap.add_argument('--near-detector', action=argparse.BooleanOptionalAction,
+                    default=False,
+                    help='launch lightweight near-field obstacle detector')
     ap.add_argument('--localization-map', default=None,
                     help='prebuilt map.yaml; skip SLAM/grid_margin and use map_server')
     ap.add_argument('--nav-profile', default='current', choices=('current', 'b9', 'release'),
@@ -1494,6 +1508,10 @@ if __name__ == '__main__':
     ap.add_argument('--speed-obstacle-corridor-half', type=float, default=0.55,
                     help='lateral half-width for obstacles inside path corridor')
     ap.add_argument('--speed-lookahead', type=float, default=1.2)
+    ap.add_argument('--speed-lateral-warn-range', type=float, default=0.0,
+                    help='lateral obstacle warning half-width in metres; 0 disables')
+    ap.add_argument('--speed-lateral-stop-clear', type=float, default=0.35,
+                    help='lateral clearance at which warning cap reaches zero')
     ap.add_argument('--speed-policy', default='',
                     help='optional JSON discrete speed policy table')
     ap.add_argument('--speed-continuous-target', action=argparse.BooleanOptionalAction,

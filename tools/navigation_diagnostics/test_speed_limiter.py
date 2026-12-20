@@ -8,7 +8,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 
 from context_speed_limiter import (  # noqa: E402
-    SpeedFeatures, SpeedLimiterCore, clearance_at, corridor_obstacle_from_points,
+    SpeedFeatures, SpeedLimiterCore, SpeedPolicy, clearance_at, corridor_obstacle_from_points,
     lateral_obstacle_from_points, nearest_corridor_obstacle, path_curvature,
     path_corridor_obstacle, pointcloud_xy_intensity, policy_state_key,
     q_softmax_target, quantize_level, terrain_obstacle_points,
@@ -285,7 +285,8 @@ def test_continuous_jerk_limit_smooths_acceleration():
     speeds = []
     accels = []
     prev = 0.0
-    for i in range(30):
+    # A rest-to-rest 1.2 m/s step at 2 m/s³ needs at least 1.55 s.
+    for i in range(36):
         r = core.step(0.05 * i, feature, policy_target=1.2)
         speeds.append(r['output_limit'])
         accels.append((r['output_limit'] - prev) / 0.05 if i else 0.0)
@@ -293,6 +294,98 @@ def test_continuous_jerk_limit_smooths_acceleration():
     assert speeds[-1] == 1.2
     assert max(accels) <= 4.0 + 1e-9
     rate_changes = [abs(accels[i] - accels[i - 1])
-                    for i in range(2, len(accels))
-                    if speeds[i] < 1.0 and speeds[i - 1] < 1.0]
+                    for i in range(1, len(accels))]
     assert max(rate_changes) <= 2.0 * 0.05 + 1e-9
+
+
+def test_q_table_dispatch_respects_discrete_switch_and_action_order():
+    levels = (0., .5, 1.2)
+    key = '7-7-0-6-0-6'
+    payload = {'levels': levels, 'policy': {key: .5},
+               'q_values': {key: [0., .1, 0.]}}
+    discrete = SpeedPolicy(payload, levels, False, .05)
+    assert discrete.lookup(key) == (.5, None, 'discrete')
+    assert discrete.lookup('7-7-0-6-2-6') == (None, None, 'missing')
+    continuous = SpeedPolicy(payload, levels, True, .05)
+    level, target, source = continuous.lookup(key)
+    assert level is None and source == 'exact'
+    assert math.isclose(target, (.5 * math.exp(2.) + 1.2) / (math.exp(2.) + 2.))
+    with np.testing.assert_raises(ValueError):
+        SpeedPolicy(payload, (0., .8, 1.2), True, .05)
+    with np.testing.assert_raises(ValueError):
+        SpeedPolicy(dict(payload, bins={'speed': [.4]}), levels, True, .05)
+
+
+def test_unseen_state_uses_nearest_q_rows_without_rule_quantization():
+    levels = (0., 1.2)
+    policy = SpeedPolicy({'levels': levels, 'q_values': {
+        '7-7-0-6-0-6': [0., 1.], '7-7-0-6-2-6': [1., 0.],
+        '0-0-0-0-0-0': [1., 0.]}}, levels, True, .05)
+    level, target, source = policy.lookup('7-7-0-6-1-6')
+    assert level is None and source == 'nearest'
+    assert math.isclose(target, .6)
+    for table in ({}, {'7-7-0-6-0-6': [float('nan'), 0.]}):
+        with np.testing.assert_raises(ValueError):
+            SpeedPolicy({'q_values': table}, levels, True, .05)
+
+
+def test_continuous_hard_caps_and_restart_after_invalid_input():
+    for constrained in (SpeedFeatures(clearance=.4), SpeedFeatures(curvature=16.),
+                        SpeedFeatures(recovery=True), SpeedFeatures(obstacle_distance=.3),
+                        SpeedFeatures(recovery=True, obstacle_distance=.3)):
+        core = SpeedLimiterCore(levels=(0., .5, 1.2), continuous=True, jerk_limit=8.,
+                                accel_rate=4., decel_rate=4.)
+        for j in range(24):
+            core.step(j * .05, SpeedFeatures(), policy_target=1.2)
+        out = core.step(1.2, constrained, policy_target=1.2)
+        assert out['output_limit'] <= min(out['caps'].values())
+        if constrained.obstacle_distance < .75:
+            assert out['output_limit'] == 0.
+        core.step(1.25, SpeedFeatures(valid=False))
+        resumed = core.step(1.3, SpeedFeatures(), policy_target=1.2)
+        assert 0. < resumed['output_limit'] <= 8. * .05 ** 2 + 1e-9
+
+
+def test_jerk_bound_includes_settling_and_restarting():
+    core = SpeedLimiterCore(levels=(0., .5, 1.2), continuous=True, jerk_limit=8.,
+                            accel_rate=4., decel_rate=4.)
+    targets = np.repeat([.83, .32, 1.1], 45)
+    speeds = [core.step(i * .05, SpeedFeatures(), policy_target=v)['output_limit']
+              for i, v in enumerate(targets)]
+    np.testing.assert_allclose(speeds[44::45], targets[44::45], atol=1e-8)
+    assert max(abs(np.diff(speeds, n=2))) <= 8. * .05 ** 2 + 1e-9
+
+
+def test_sparse_q_inference_does_not_copy_a_single_distant_stop():
+    policy = SpeedPolicy({'q_values': {'7-7-0-6-0-1': [1., 0.],
+                                       '7-7-0-6-1-1': [0., 1.],
+                                       '7-7-0-6-0-2': [0., 1.]}},
+                         (0., .5), True, .05)
+    assert policy.lookup('7-7-0-6-0-1')[1] < 1e-6
+    # The nearest state is five bins away, the other two six each.
+    expected = .5 * (2 / 6) / (1 / 5 + 2 / 6)
+    assert math.isclose(policy.lookup('7-7-5-6-0-1')[1], expected, abs_tol=1e-8)
+
+
+def test_lateral_warning_envelope_slows_for_crossing_obstacle():
+    core = SpeedLimiterCore(levels=(0.0, 0.15, 0.30, 0.50, 0.80, 1.20),
+                            open_clearance=0.6, narrow_clearance=0.42,
+                            narrow_min_speed=0.30, obstacle_stop=0.9,
+                            obstacle_decel=3.0, lateral_warn_range=0.8,
+                            lateral_stop_clear=0.35, continuous=True)
+    far = SpeedFeatures(clearance=3.0, obstacle_distance=float('inf'),
+                        curvature=0.0, recovery=False, valid=True,
+                        obstacle_lateral=0.90)
+    near = SpeedFeatures(clearance=3.0, obstacle_distance=float('inf'),
+                         curvature=0.0, recovery=False, valid=True,
+                         obstacle_lateral=0.60)
+    stop = SpeedFeatures(clearance=3.0, obstacle_distance=float('inf'),
+                         curvature=0.0, recovery=False, valid=True,
+                         obstacle_lateral=0.30)
+    r_far = core.step(0.0, far, policy_target=1.2)
+    r_near = core.step(0.05, near, policy_target=1.2)
+    r_stop = core.step(0.10, stop, policy_target=1.2)
+    assert r_far['caps']['lateral'] == 1.20
+    assert 0.0 < r_near['caps']['lateral'] < 1.20
+    assert r_stop['caps']['lateral'] == 0.0
+    assert r_stop['target_speed'] == 0.0

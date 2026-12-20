@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Rule-based context speed limiter for Nav2 velocity commands.
+"""Policy and safety speed limiter for Nav2 velocity commands.
 
-This file first provides a ROS-independent core so the speed policy can be
-unit-tested without starting ROS or Gazebo. The rclpy wrapper is added later
-and imports the same core.
+The ROS node and the offline evaluator share policy inference and safety
+limits. ROS imports stay inside the wrapper for offline tests.
 """
 from dataclasses import dataclass, field
 import math
@@ -97,7 +96,7 @@ def q_softmax_target(q_values, levels, temperature=0.1):
     if q.shape != levels.shape or len(levels) == 0:
         return 0.0
     if not np.all(np.isfinite(q)):
-        return float(levels[int(np.nanargmax(q))])
+        return 0.0
     temp = float(temperature)
     if not math.isfinite(temp) or temp <= 0.0:
         return float(levels[int(np.argmax(q))])
@@ -107,6 +106,54 @@ def q_softmax_target(q_values, levels, temperature=0.1):
     if not math.isfinite(total) or total <= 0.0:
         return float(levels[int(np.argmax(q))])
     return float(np.dot(weights / total, levels))
+
+
+class SpeedPolicy:
+    """Keep the original action table independent of continuous Q inference."""
+
+    def __init__(self, payload, levels, continuous, temperature):
+        self.levels = tuple(levels)
+        self.temperature = float(temperature)
+        self.actions = {} if continuous else {
+            str(k): float(v) for k, v in payload.get('policy', {}).items()}
+        self.targets = {}
+        if not continuous:
+            return
+        if tuple(payload.get('levels', levels)) != self.levels:
+            raise ValueError('Q action levels must match configured speed levels')
+        if 'bins' in payload and {k: tuple(v) for k, v in payload['bins'].items()} != POLICY_BINS:
+            raise ValueError('Q state bins must match configured feature bins')
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError('continuous_target requires positive policy_temperature')
+        for key, row in payload.get('q_values', {}).items():
+            values = np.asarray(row, dtype=float)
+            if values.shape != (len(levels),) or not np.all(np.isfinite(values)):
+                raise ValueError(f'Invalid Q row for {key}')
+            self.targets[key] = q_softmax_target(values, self.levels, self.temperature)
+        if not self.targets:
+            raise ValueError('continuous_target requires a policy with q_values')
+        self.states = np.array([self._state(k) for k in self.targets])
+        self.speeds = np.array(list(self.targets.values()))
+
+    @staticmethod
+    def _state(key):
+        state = tuple(int(i) for i in key.split('-'))
+        if (len(state) != len(POLICY_BINS) or '-'.join(map(str, state)) != key or
+                any(i < 0 or i > len(bins) for i, bins in zip(state, POLICY_BINS.values()))):
+            raise ValueError(f'Invalid speed policy state {key}')
+        return state
+
+    def lookup(self, key):
+        if not self.targets:
+            return self.actions.get(key), None, 'discrete' if key in self.actions else 'missing'
+        if key in self.targets:
+            return None, self.targets[key], 'exact'
+        # For unseen states mix neighbouring softmax policies, not raw Q
+        # magnitudes. One high-contrast row must not dominate distant bins.
+        distance = np.abs(self.states - self._state(key)).sum(axis=1)
+        nearby = distance <= distance.min() + 1
+        speed = np.average(self.speeds[nearby], weights=1. / distance[nearby])
+        return None, float(speed), 'nearest'
 
 
 @dataclass
@@ -136,6 +183,8 @@ class SpeedLimiterCore:
     accel_rate: float = 1.0
     decel_rate: float = 2.0
     jerk_limit: float = 0.0
+    lateral_warn_range: float = 0.0
+    lateral_stop_clear: float = 0.35
     continuous: bool = False
     target_level: float = field(init=False, default=0.0)
     output_limit: float = field(init=False, default=0.0)
@@ -167,6 +216,27 @@ class SpeedLimiterCore:
             return float(self.levels[-1])
         return math.sqrt(self.lat_accel / kappa)
 
+    def _lateral_cap(self, lateral):
+        warn = float(self.lateral_warn_range)
+        if warn <= 0.0 or not math.isfinite(lateral) or lateral >= warn:
+            return float(self.levels[-1])
+        stop = float(self.lateral_stop_clear)
+        if lateral <= stop:
+            return 0.0
+        return (float(self.levels[-1]) * (lateral - stop) / (warn - stop))
+
+    def _jerk_step(self, delta, dt):
+        """Reserve enough velocity change to ramp acceleration back to zero."""
+        da = self.jerk_limit * dt
+        # With n ticks of braking, sum(a - i*da, i=0..n-1) * dt
+        # must fit in abs(delta). Solve for the largest feasible first a.
+        ticks = max(1, math.ceil(math.sqrt(.25 + 2 * abs(delta) / (dt * da)) - .5))
+        brake_accel = abs(delta) / (ticks * dt) + .5 * (ticks - 1) * da
+        desired = max(-self.decel_rate, min(self.accel_rate,
+                                           math.copysign(brake_accel, delta)))
+        self._output_accel += max(-da, min(da, desired - self._output_accel))
+        self.output_limit += self._output_accel * dt
+
     def step(self, now, feature, policy_level=None, policy_target=None):
         now = float(now)
         dt = 0.0 if self._last_t is None else max(0.0, now - self._last_t)
@@ -174,6 +244,7 @@ class SpeedLimiterCore:
 
         if not feature.valid:
             self.output_limit = 0.0
+            self._output_accel = 0.0
             self.target_level = 0.0
             self._pending_level = 0.0
             self._pending_since = None
@@ -185,59 +256,29 @@ class SpeedLimiterCore:
                 'caps': {},
             }
 
-        # During recovery the behavior server already plans a collision-free
-        # free-space escape (inflation exit). The forward path corridor can
-        # still point through the blocking obstacle, so applying its hard stop
-        # here would zero the escape command and deadlock recovery.
+        # Preserve the legacy recovery bypass only for discrete mode.
+        # Continuous targets must respect all four safety ceilings immediately.
         caps = {
             'clearance': self._clearance_cap(float(feature.clearance)),
-            'obstacle': (float('inf') if feature.recovery else
+            'obstacle': (float('inf') if feature.recovery and not self.continuous else
                          self._obstacle_cap(float(feature.obstacle_distance))),
             'curve': self._curve_cap(float(feature.curvature)),
             'recovery': self.recovery_level if feature.recovery else float(self.levels[-1]),
         }
+        if self.lateral_warn_range > 0.0:
+            caps['lateral'] = (float('inf') if feature.recovery else
+                               self._lateral_cap(float(feature.obstacle_lateral)))
         cap = min(caps.values())
 
         if self.continuous:
-            policy_used = False
-            zero_fallback = False
-            if policy_target is not None:
-                desired = float(policy_target)
-                if not math.isfinite(desired):
-                    desired = 0.0
-                desired = max(0.0, min(desired, float(self.levels[-1])))
-                policy_used = True
-            elif policy_level is not None:
-                desired = float(policy_level)
-                if not math.isfinite(desired):
-                    desired = 0.0
-                desired = max(0.0, min(desired, float(self.levels[-1])))
-                if desired <= 0.0 and cap > 0.0:
-                    desired = float(cap)
-                    zero_fallback = True
-                else:
-                    policy_used = True
-            else:
-                desired = float(cap)
-            # Rule caps form a continuous safety ceiling; policy can only
-            # choose a slower speed, never exceed the safety envelope.
-            desired = min(desired, float(cap))
-            self.target_level = desired
-            self._pending_level = desired
-            self._pending_since = None
-            target = float(desired)
+            desired = float(policy_target) if policy_target is not None else 0.0
+            if not math.isfinite(desired):
+                desired = 0.0
+            target = max(0.0, min(desired, float(cap), float(self.levels[-1])))
+            self.target_level = target
             delta = target - self.output_limit
             if self.jerk_limit > 0.0 and dt > 0.0:
-                a_des = max(-self.decel_rate, min(
-                    self.accel_rate, delta / dt))
-                max_da = self.jerk_limit * dt
-                self._output_accel += max(
-                    -max_da, min(max_da, a_des - self._output_accel))
-                prev = self.output_limit
-                self.output_limit = max(
-                    0.0, self.output_limit + self._output_accel * dt)
-                if (target - prev) * (target - self.output_limit) <= 0.0:
-                    self.output_limit = target
+                self._jerk_step(delta, dt)
             else:
                 rate = self.accel_rate if delta >= 0.0 else self.decel_rate
                 step = rate * dt
@@ -245,13 +286,12 @@ class SpeedLimiterCore:
                     self.output_limit = target
                 else:
                     self.output_limit += math.copysign(step, delta)
-            hard_limit = min(caps['obstacle'], caps['recovery'])
-            self.output_limit = min(self.output_limit, hard_limit)
-            reason = ('policy' if policy_used else
-                      'policy_zero_fallback' if zero_fallback else
-                      min(caps, key=caps.get))
+            if self.output_limit >= cap or self.output_limit <= 0.0:
+                self.output_limit = max(0.0, min(self.output_limit, cap))
+                self._output_accel = 0.0
+            reason = min(caps, key=caps.get) if cap < desired else 'policy'
             return {
-                'selected_level': quantize_level(desired, self.levels),
+                'selected_level': quantize_level(target, self.levels),
                 'target_speed': target,
                 'output_limit': self.output_limit,
                 'reason': reason,
@@ -554,6 +594,8 @@ def start_ros_node():
             self.declare_parameter('obstacle_corridor_half_width', 0.30)
             self.declare_parameter('lookahead', 1.2)
             self.declare_parameter('obstacle_cloud_topic', '/terrain_map')
+            self.declare_parameter('near_cloud_topic', '/near_obstacle_cloud')
+            self.declare_parameter('near_timeout', 0.5)
             self.declare_parameter('min_obstacle_height', 0.10)
             self.declare_parameter('max_obstacle_height', 2.0)
             self.declare_parameter('map_timeout', 2.0)
@@ -568,6 +610,8 @@ def start_ros_node():
             self.declare_parameter('continuous_target', False)
             self.declare_parameter('policy_temperature', 0.1)
             self.declare_parameter('jerk_limit', 0.0)
+            self.declare_parameter('lateral_warn_range', 0.0)
+            self.declare_parameter('lateral_stop_clear', 0.35)
             self.declare_parameter('log_period', 0.5)
 
             p = self.get_parameter
@@ -586,6 +630,8 @@ def start_ros_node():
                 accel_rate=p('accel_rate').value,
                 decel_rate=p('decel_rate').value,
                 jerk_limit=p('jerk_limit').value,
+                lateral_warn_range=p('lateral_warn_range').value,
+                lateral_stop_clear=p('lateral_stop_clear').value,
                 continuous=bool(p('continuous_target').value))
             self.levels = levels
             self.corridor_half_width = float(p('corridor_half_width').value)
@@ -605,6 +651,9 @@ def start_ros_node():
             self.cmd_t = None
             self.obstacle_cloud = None
             self.obstacle_cloud_t = None
+            self.near_cloud = None
+            self.near_cloud_t = None
+            self.near_timeout = float(p('near_timeout').value)
             self.odom = None
             self.odom_t = None
             self.path = None
@@ -621,21 +670,17 @@ def start_ros_node():
                 p('controller_escape_hold_s').value)
             self.last_recoveries = 0
             self.last_log = 0.0
-            self.policy = {}
-            self.q_values = {}
-            self.policy_temperature = float(p('policy_temperature').value)
+            payload = {}
             policy_path = str(p('policy_file').value)
             if policy_path:
                 with open(policy_path, encoding='utf-8') as stream:
                     payload = json.load(stream)
-                self.policy = {str(k): float(v)
-                               for k, v in payload.get('policy', {}).items()}
-                for key, row in payload.get('q_values', {}).items():
-                    if isinstance(row, list) and len(row) == len(levels):
-                        self.q_values[str(key)] = [float(v) for v in row]
+            self.policy = SpeedPolicy(payload, levels, self.core.continuous,
+                                      p('policy_temperature').value)
+            if policy_path:
                 self.get_logger().info(
-                    f'Loaded speed policy {policy_path} with {len(self.policy)} states'
-                    f' and {len(self.q_values)} Q rows')
+                    f'Loaded speed policy {policy_path} with {len(self.policy.actions)} actions'
+                    f' and {len(self.policy.targets)} active Q rows')
 
             map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                  reliability=ReliabilityPolicy.RELIABLE)
@@ -645,6 +690,10 @@ def start_ros_node():
                                      reliability=ReliabilityPolicy.RELIABLE)
             self.create_subscription(PointCloud2, p('obstacle_cloud_topic').value,
                                      self.on_obstacle_cloud, terrain_qos)
+            near_qos = QoSProfile(depth=5,
+                                  reliability=ReliabilityPolicy.BEST_EFFORT)
+            self.create_subscription(PointCloud2, p('near_cloud_topic').value,
+                                     self.on_near_cloud, near_qos)
             self.create_subscription(OccupancyGrid, '/map', self.on_map, map_qos)
             self.create_subscription(NavPath, '/plan', self.on_path, 10)
             self.create_subscription(Odometry, '/odometry', self.on_odom,
@@ -668,6 +717,10 @@ def start_ros_node():
         def on_obstacle_cloud(self, msg):
             self.obstacle_cloud = msg
             self.obstacle_cloud_t = time.monotonic()
+
+        def on_near_cloud(self, msg):
+            self.near_cloud = msg
+            self.near_cloud_t = time.monotonic()
 
         def on_odom(self, msg):
             self.odom = msg
@@ -723,24 +776,23 @@ def start_ros_node():
             bx, by = _rotate_xy_by_quat(tangent_map[0], tangent_map[1], q)
             return math.atan2(by, bx)
 
-        def _map_cloud_obstacle(self, robot_xy, tangent_map, path_obstacle=None):
-            if (self.obstacle_cloud is None or self.map_msg is None or
-                    self.static_blocked_dilated is None):
-                return float('inf'), float('inf')
-            decoded = pointcloud_xy_intensity(self.obstacle_cloud)
+        def _cloud_points_map(self, cloud):
+            if cloud is None or self.map_msg is None or self.static_blocked_dilated is None:
+                return None, None
+            decoded = pointcloud_xy_intensity(cloud)
             if decoded is None:
-                return float('inf'), float('inf')
+                return None, None
             x, y, z, intensity = decoded
             points_xy = terrain_obstacle_points(
                 x, y, z, intensity, self.min_obstacle_height,
                 self.max_obstacle_height)
             if len(points_xy) == 0:
-                return float('inf'), float('inf')
+                return None, None
             try:
                 tf = self.tf_buffer.lookup_transform(
-                    'map', self.obstacle_cloud.header.frame_id, Time())
+                    'map', cloud.header.frame_id, Time())
             except Exception:
-                return float('inf'), float('inf')
+                return None, None
             q = tf.transform.rotation
             qx, qy, qz, qw = q.x, q.y, q.z, q.w
             vx, vy = points_xy[:, 0], points_xy[:, 1]
@@ -760,18 +812,37 @@ def start_ros_node():
             rows = np.floor((my - oy) / res).astype(int)
             inb = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
             if not inb.any():
-                return float('inf'), float('inf')
+                return None, q
             idx = np.flatnonzero(inb)
             # Ignore points on the prebuilt static map (walls and known prior
             # obstacles); they are handled by planning and static clearance.
             blocked = self.static_blocked_dilated[rows[idx], cols[idx]]
             idx = idx[~blocked]
             if len(idx) == 0:
+                return None, q
+            return np.column_stack((mx[idx], my[idx])), q
+
+        def _map_cloud_obstacle(self, robot_xy, tangent_map, path_obstacle=None):
+            clouds = [self.obstacle_cloud]
+            if (self.near_cloud is not None and
+                    time.monotonic() - self.near_cloud_t <= self.near_timeout):
+                clouds.append(self.near_cloud)
+            parts = []
+            last_q = None
+            for cloud in clouds:
+                pts, q = self._cloud_points_map(cloud)
+                if q is not None:
+                    last_q = q
+                if pts is not None and len(pts):
+                    parts.append(pts)
+            if not parts:
                 return float('inf'), float('inf')
-            points = np.column_stack((mx[idx], my[idx]))
-            if tangent_map is None:
-                tx, ty = _rotate_xy_by_quat(1.0, 0.0, q)
+            points = np.vstack(parts)
+            if tangent_map is None and last_q is not None:
+                tx, ty = _rotate_xy_by_quat(1.0, 0.0, last_q)
                 tangent_map = (tx, ty)
+            if tangent_map is None:
+                return float('inf'), float('inf')
             if path_obstacle is not None and len(path_obstacle) >= 2:
                 distance = path_corridor_obstacle(
                     points, robot_xy, path_obstacle,
@@ -783,7 +854,6 @@ def start_ros_node():
             lateral = lateral_obstacle_from_points(
                 points, robot_xy, tangent_map, max_forward=3.0)
             return distance, lateral
-
         def _path_window(self, robot_xy):
             if self.path is None or len(self.path.poses) < 2:
                 return [], 0.0, None, 99.0, None
@@ -865,14 +935,10 @@ def start_ros_node():
             policy_level = None
             policy_target = None
             policy_key = None
-            if self.policy and feature.valid:
+            policy_source = None
+            if feature.valid and (self.policy.actions or self.policy.targets):
                 policy_key = policy_state_key(feature)
-                if self.q_values and policy_key in self.q_values:
-                    policy_target = q_softmax_target(
-                        self.q_values[policy_key], self.levels,
-                        self.policy_temperature)
-                else:
-                    policy_level = self.policy.get(policy_key)
+                policy_level, policy_target, policy_source = self.policy.lookup(policy_key)
             decision = self.core.step(
                 now, feature, policy_level=policy_level,
                 policy_target=policy_target)
@@ -896,6 +962,7 @@ def start_ros_node():
                     'target_speed': decision['target_speed'],
                     'output_limit': decision['output_limit'],
                     'policy_target': policy_target,
+                    'policy_source': policy_source,
                     'reason': decision['reason'],
                     'valid': feature.valid,
                     'clearance': feature.clearance,

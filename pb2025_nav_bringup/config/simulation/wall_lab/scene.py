@@ -29,9 +29,12 @@ def line(a, b):
 
 
 class World:
-    def __init__(self, name, file, dynamic=None):
+    def __init__(self, name, file, dynamic=None, lidar_pitch_offset=0.0):
         self.name = name
         self.dynamic = dynamic
+        # Additional physical lidar pitch (degrees) relative to the archived
+        # scan pattern; negative tilts the field of view downward.
+        self.lidar_pitch_offset = float(lidar_pitch_offset)
         if name in ('open', 'open_trap'):
             self.boxes = [(-6., -4., -5.9, 8.), (6., -4., 6.1, 8.),
                           (-6., -4., 6., -3.9), (-6., 8., 6., 8.1)]
@@ -165,6 +168,10 @@ class World:
         # The archived XYZ directions are already rotated by the SDK. Only
         # remove the old translation, never apply the installation rotation twice.
         dt, dx, dy, dz, lines = pattern
+        if self.lidar_pitch_offset:
+            pitch = np.deg2rad(self.lidar_pitch_offset)
+            cp, sp = np.cos(pitch), np.sin(pitch)
+            dx, dz = cp * dx + sp * dz, -sp * dx + cp * dz
         yaw = np.unwrap(states[:, 3])+states[:, 7]
         t = dt*1e-9
         stamps = np.arange(11)*.005
