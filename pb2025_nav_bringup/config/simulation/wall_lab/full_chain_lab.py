@@ -898,6 +898,11 @@ def launch_nodes(opt, params_file, out):
             if not policy_file.is_file():
                 raise FileNotFoundError(f'speed policy not found: {policy_file}')
             limiter_args += ['-p', f'policy_file:={policy_file}']
+        limiter_args += [
+            '-p', f'continuous_target:={"true" if getattr(opt, "speed_continuous_target", False) else "false"}',
+            '-p', f'policy_temperature:={float(getattr(opt, "speed_policy_temperature", 0.1)):.6f}',
+            '-p', f'jerk_limit:={float(getattr(opt, "speed_jerk_limit", 0.0)):.6f}',
+        ]
         spawn('context_speed_limiter', limiter_args)
     spawn('fake_vel_transform', [
         ros_exe('fake_vel_transform', 'fake_vel_transform_node'),
@@ -1491,6 +1496,13 @@ if __name__ == '__main__':
     ap.add_argument('--speed-lookahead', type=float, default=1.2)
     ap.add_argument('--speed-policy', default='',
                     help='optional JSON discrete speed policy table')
+    ap.add_argument('--speed-continuous-target', action=argparse.BooleanOptionalAction,
+                    default=False,
+                    help='use continuous softmax Q target in the speed limiter')
+    ap.add_argument('--speed-policy-temperature', type=float, default=0.1,
+                    help='softmax temperature for continuous Q policy target')
+    ap.add_argument('--speed-jerk-limit', type=float, default=0.0,
+                    help='acceleration slew limit (m/s^3); 0 disables')
     ap.add_argument('--filter', default='full', choices=('raw', 'cylinder', 'ground', 'full'))
     ap.add_argument('--min-height', type=float, default=-.35)
     ap.add_argument('--spin-rate', type=float, default=3.)

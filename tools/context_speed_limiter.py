@@ -90,6 +90,25 @@ def quantize_level(speed, levels=LEVELS):
     return max((float(v) for v in levels if v <= speed + 1e-9), default=0.0)
 
 
+def q_softmax_target(q_values, levels, temperature=0.1):
+    """Blend discrete speed levels into a continuous RL target speed."""
+    q = np.asarray(q_values, dtype=float)
+    levels = np.asarray(levels, dtype=float)
+    if q.shape != levels.shape or len(levels) == 0:
+        return 0.0
+    if not np.all(np.isfinite(q)):
+        return float(levels[int(np.nanargmax(q))])
+    temp = float(temperature)
+    if not math.isfinite(temp) or temp <= 0.0:
+        return float(levels[int(np.argmax(q))])
+    z = (q - float(np.max(q))) / temp
+    weights = np.exp(np.clip(z, -700.0, 0.0))
+    total = float(weights.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        return float(levels[int(np.argmax(q))])
+    return float(np.dot(weights / total, levels))
+
+
 @dataclass
 class SpeedFeatures:
     clearance: float = 99.0
@@ -116,8 +135,11 @@ class SpeedLimiterCore:
     upshift_hold_s: float = 0.5
     accel_rate: float = 1.0
     decel_rate: float = 2.0
+    jerk_limit: float = 0.0
+    continuous: bool = False
     target_level: float = field(init=False, default=0.0)
     output_limit: float = field(init=False, default=0.0)
+    _output_accel: float = field(init=False, default=0.0)
     _pending_level: float = field(init=False, default=0.0)
     _pending_since: float = field(init=False, default=None)
     _last_t: float = field(init=False, default=None)
@@ -145,7 +167,7 @@ class SpeedLimiterCore:
             return float(self.levels[-1])
         return math.sqrt(self.lat_accel / kappa)
 
-    def step(self, now, feature, policy_level=None):
+    def step(self, now, feature, policy_level=None, policy_target=None):
         now = float(now)
         dt = 0.0 if self._last_t is None else max(0.0, now - self._last_t)
         self._last_t = now
@@ -175,6 +197,67 @@ class SpeedLimiterCore:
             'recovery': self.recovery_level if feature.recovery else float(self.levels[-1]),
         }
         cap = min(caps.values())
+
+        if self.continuous:
+            policy_used = False
+            zero_fallback = False
+            if policy_target is not None:
+                desired = float(policy_target)
+                if not math.isfinite(desired):
+                    desired = 0.0
+                desired = max(0.0, min(desired, float(self.levels[-1])))
+                policy_used = True
+            elif policy_level is not None:
+                desired = float(policy_level)
+                if not math.isfinite(desired):
+                    desired = 0.0
+                desired = max(0.0, min(desired, float(self.levels[-1])))
+                if desired <= 0.0 and cap > 0.0:
+                    desired = float(cap)
+                    zero_fallback = True
+                else:
+                    policy_used = True
+            else:
+                desired = float(cap)
+            # Rule caps form a continuous safety ceiling; policy can only
+            # choose a slower speed, never exceed the safety envelope.
+            desired = min(desired, float(cap))
+            self.target_level = desired
+            self._pending_level = desired
+            self._pending_since = None
+            target = float(desired)
+            delta = target - self.output_limit
+            if self.jerk_limit > 0.0 and dt > 0.0:
+                a_des = max(-self.decel_rate, min(
+                    self.accel_rate, delta / dt))
+                max_da = self.jerk_limit * dt
+                self._output_accel += max(
+                    -max_da, min(max_da, a_des - self._output_accel))
+                prev = self.output_limit
+                self.output_limit = max(
+                    0.0, self.output_limit + self._output_accel * dt)
+                if (target - prev) * (target - self.output_limit) <= 0.0:
+                    self.output_limit = target
+            else:
+                rate = self.accel_rate if delta >= 0.0 else self.decel_rate
+                step = rate * dt
+                if abs(delta) <= step:
+                    self.output_limit = target
+                else:
+                    self.output_limit += math.copysign(step, delta)
+            hard_limit = min(caps['obstacle'], caps['recovery'])
+            self.output_limit = min(self.output_limit, hard_limit)
+            reason = ('policy' if policy_used else
+                      'policy_zero_fallback' if zero_fallback else
+                      min(caps, key=caps.get))
+            return {
+                'selected_level': quantize_level(desired, self.levels),
+                'target_speed': target,
+                'output_limit': self.output_limit,
+                'reason': reason,
+                'caps': caps,
+            }
+
         rule_level = quantize_level(cap, self.levels)
         policy_used = False
         zero_fallback = False
@@ -230,7 +313,6 @@ class SpeedLimiterCore:
             'reason': reason,
             'caps': caps,
         }
-
 
 def build_clearance_grid(occupancy, resolution):
     occ = np.asarray(occupancy)
@@ -483,6 +565,9 @@ def start_ros_node():
             self.declare_parameter('controller_escape_topic', '/inflation_escape_active')
             self.declare_parameter('controller_escape_hold_s', 0.3)
             self.declare_parameter('policy_file', '')
+            self.declare_parameter('continuous_target', False)
+            self.declare_parameter('policy_temperature', 0.1)
+            self.declare_parameter('jerk_limit', 0.0)
             self.declare_parameter('log_period', 0.5)
 
             p = self.get_parameter
@@ -499,7 +584,9 @@ def start_ros_node():
                 recovery_level=p('recovery_level').value,
                 upshift_hold_s=p('upshift_hold_s').value,
                 accel_rate=p('accel_rate').value,
-                decel_rate=p('decel_rate').value)
+                decel_rate=p('decel_rate').value,
+                jerk_limit=p('jerk_limit').value,
+                continuous=bool(p('continuous_target').value))
             self.levels = levels
             self.corridor_half_width = float(p('corridor_half_width').value)
             self.obstacle_corridor_half_width = float(
@@ -535,14 +622,20 @@ def start_ros_node():
             self.last_recoveries = 0
             self.last_log = 0.0
             self.policy = {}
+            self.q_values = {}
+            self.policy_temperature = float(p('policy_temperature').value)
             policy_path = str(p('policy_file').value)
             if policy_path:
                 with open(policy_path, encoding='utf-8') as stream:
                     payload = json.load(stream)
                 self.policy = {str(k): float(v)
                                for k, v in payload.get('policy', {}).items()}
+                for key, row in payload.get('q_values', {}).items():
+                    if isinstance(row, list) and len(row) == len(levels):
+                        self.q_values[str(key)] = [float(v) for v in row]
                 self.get_logger().info(
-                    f'Loaded speed policy {policy_path} with {len(self.policy)} states')
+                    f'Loaded speed policy {policy_path} with {len(self.policy)} states'
+                    f' and {len(self.q_values)} Q rows')
 
             map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                  reliability=ReliabilityPolicy.RELIABLE)
@@ -770,9 +863,19 @@ def start_ros_node():
                         goal_distance=remaining,
                         obstacle_lateral=obstacle_lateral)
             policy_level = None
+            policy_target = None
+            policy_key = None
             if self.policy and feature.valid:
-                policy_level = self.policy.get(policy_state_key(feature))
-            decision = self.core.step(now, feature, policy_level=policy_level)
+                policy_key = policy_state_key(feature)
+                if self.q_values and policy_key in self.q_values:
+                    policy_target = q_softmax_target(
+                        self.q_values[policy_key], self.levels,
+                        self.policy_temperature)
+                else:
+                    policy_level = self.policy.get(policy_key)
+            decision = self.core.step(
+                now, feature, policy_level=policy_level,
+                policy_target=policy_target)
 
             out = Twist()
             if cmd_fresh:
@@ -788,11 +891,11 @@ def start_ros_node():
             self.pub.publish(out)
             if now - self.last_log >= self.log_period:
                 self.last_log = now
-                policy_key = (policy_state_key(feature)
-                              if self.policy and feature.valid else None)
                 payload = {
                     'selected_level': decision['selected_level'],
+                    'target_speed': decision['target_speed'],
                     'output_limit': decision['output_limit'],
+                    'policy_target': policy_target,
                     'reason': decision['reason'],
                     'valid': feature.valid,
                     'clearance': feature.clearance,

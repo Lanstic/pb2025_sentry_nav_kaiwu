@@ -11,7 +11,7 @@ from context_speed_limiter import (  # noqa: E402
     SpeedFeatures, SpeedLimiterCore, clearance_at, corridor_obstacle_from_points,
     lateral_obstacle_from_points, nearest_corridor_obstacle, path_curvature,
     path_corridor_obstacle, pointcloud_xy_intensity, policy_state_key,
-    quantize_level, terrain_obstacle_points,
+    q_softmax_target, quantize_level, terrain_obstacle_points,
 )
 
 
@@ -238,3 +238,61 @@ def test_narrow_obstacle_corridor_ignores_safe_side_obstacle():
     assert path_corridor_obstacle([(-1.5, 0.45)], robot, straight, 0.30, 3.0) == float('inf')
     d = path_corridor_obstacle([(-1.5, 0.20)], robot, straight, 0.30, 3.0)
     assert abs(d - math.hypot(1.5, 0.20)) < 1e-9
+
+
+def test_q_softmax_target_is_continuous_and_temperature_sensitive():
+    levels = (0.0, 0.15, 0.30, 0.50, 0.80, 1.20)
+    uniform = q_softmax_target([0.0] * 6, levels, 0.1)
+    assert abs(uniform - sum(levels) / 6.0) < 1e-9
+    q = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    cold = q_softmax_target(q, levels, 0.01)
+    hot = q_softmax_target(q, levels, 1.0)
+    assert 1.15 < cold <= 1.20
+    assert uniform < hot < cold <= 1.2
+
+
+def test_continuous_core_ramps_to_soft_target_with_safety_ceiling():
+    levels = (0.0, 0.15, 0.30, 0.50, 0.80, 1.20)
+    core = SpeedLimiterCore(levels=levels, open_clearance=0.6,
+                            narrow_clearance=0.42, narrow_min_speed=0.30,
+                            obstacle_stop=0.9, obstacle_decel=3.0,
+                            accel_rate=4.0, decel_rate=4.0, continuous=True)
+    open_feature = SpeedFeatures(clearance=3.0, obstacle_distance=float('inf'),
+                                 curvature=0.0, recovery=False, valid=True)
+    r = core.step(0.0, open_feature, policy_target=0.73)
+    assert r['target_speed'] == 0.73
+    assert r['selected_level'] == 0.50
+    r = core.step(0.05, open_feature, policy_target=0.73)
+    assert abs(r['output_limit'] - 0.20) < 1e-9
+    for i in range(2, 12):
+        r = core.step(0.05 * i, open_feature, policy_target=0.73)
+    assert abs(r['output_limit'] - 0.73) < 1e-9
+    capped_feature = SpeedFeatures(clearance=0.50, obstacle_distance=float('inf'),
+                                   curvature=0.0, recovery=False, valid=True)
+    r = core.step(1.0, capped_feature, policy_target=1.2)
+    assert r['target_speed'] < 1.2
+    assert r['caps']['clearance'] == r['target_speed']
+
+
+def test_continuous_jerk_limit_smooths_acceleration():
+    core = SpeedLimiterCore(levels=(0.0, 0.15, 0.30, 0.50, 0.80, 1.20),
+                            open_clearance=0.6, narrow_clearance=0.42,
+                            narrow_min_speed=0.30, accel_rate=4.0,
+                            decel_rate=4.0, jerk_limit=2.0, continuous=True,
+                            upshift_hold_s=0.0)
+    feature = SpeedFeatures(clearance=3.0, obstacle_distance=float('inf'),
+                            curvature=0.0, recovery=False, valid=True)
+    speeds = []
+    accels = []
+    prev = 0.0
+    for i in range(30):
+        r = core.step(0.05 * i, feature, policy_target=1.2)
+        speeds.append(r['output_limit'])
+        accels.append((r['output_limit'] - prev) / 0.05 if i else 0.0)
+        prev = r['output_limit']
+    assert speeds[-1] == 1.2
+    assert max(accels) <= 4.0 + 1e-9
+    rate_changes = [abs(accels[i] - accels[i - 1])
+                    for i in range(2, len(accels))
+                    if speeds[i] < 1.0 and speeds[i - 1] < 1.0]
+    assert max(rate_changes) <= 2.0 * 0.05 + 1e-9

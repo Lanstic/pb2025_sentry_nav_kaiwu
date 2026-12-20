@@ -204,8 +204,15 @@ class SpeedEnv:
             goal_distance=max(0.0, self.total - self.s),
             obstacle_lateral=obstacle_lateral)
 
-    def step(self, action_index):
-        target = float(self.levels[int(action_index)])
+    def step(self, action):
+        if isinstance(action, (int, np.integer)):
+            action_index = int(action)
+            target = float(self.levels[action_index])
+        else:
+            target = float(np.clip(float(action), 0.0,
+                                   float(self.levels[-1])))
+            action_index = int(np.argmin(
+                np.abs(np.asarray(self.levels) - target)))
         self.delay.append(target)
         delayed = self.delay.pop(0)
         delta = max(-DECEL * DT, min(ACCEL * DT, delayed - self.v))
@@ -288,6 +295,56 @@ def evaluate_policy(policy, scenarios, levels=LEVELS, obstacle_corridor_half=Non
     return metrics
 
 
+def softmax_policy_target(q, levels, temperature=0.1):
+    """Map a discrete Q row to a continuous speed target."""
+    q = np.asarray(q, dtype=float)
+    levels = np.asarray(levels, dtype=float)
+    if q.shape != levels.shape or temperature <= 0.0:
+        return float(levels[int(np.argmax(q))])
+    z = (q - float(np.max(q))) / float(temperature)
+    weights = np.exp(z)
+    total = float(weights.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        return float(levels[int(np.argmax(q))])
+    return float(np.dot(weights / total, levels))
+
+
+def continuous_rule_cap(feature, levels):
+    core = SpeedLimiterCore(
+        levels=tuple(levels), open_clearance=0.6, narrow_clearance=0.42,
+        narrow_min_speed=0.30, obstacle_stop=0.9, obstacle_margin=0.4,
+        obstacle_decel=3.0, lat_accel=2.5, recovery_level=0.5)
+    return min(
+        core._clearance_cap(float(feature.clearance)),
+        core._obstacle_cap(float(feature.obstacle_distance)),
+        core._curve_cap(float(feature.curvature)),
+        core.recovery_level if feature.recovery else float(levels[-1]),
+    )
+
+
+def evaluate_continuous_policy(q_values, scenarios, levels, temperature=0.1,
+                               obstacle_corridor_half=None):
+    metrics = {}
+    for scenario in scenarios:
+        env = SpeedEnv(scenario, levels=levels,
+                       obstacle_corridor_half=obstacle_corridor_half)
+        feature = env.reset()
+        info = {}
+        for _ in range(int(MAX_TIME / DT) + 5):
+            key = policy_state_key(feature)
+            q = q_values.get(key)
+            if q is not None:
+                target = softmax_policy_target(q, levels, temperature)
+            else:
+                target = rule_level(feature, levels)
+            target = min(float(target), continuous_rule_cap(feature, levels))
+            feature, _, done, info = env.step(float(target))
+            if done:
+                break
+        metrics[scenario['name']] = info
+    return metrics
+
+
 def policy_score(metrics):
     score = 0.0
     for result in metrics.values():
@@ -308,6 +365,7 @@ def train_one(seed, scenarios, args, levels=LEVELS, obstacle_corridor_half=None)
                      obstacle_corridor_half=obstacle_corridor_half)
             for s in scenarios]
     best_policy = {}
+    best_q = {}
     best_result = {}
     best_score = -float('inf')
     best_episode = 0
@@ -339,6 +397,7 @@ def train_one(seed, scenarios, args, levels=LEVELS, obstacle_corridor_half=None)
             if score > best_score:
                 best_score = score
                 best_policy = policy
+                best_q = {k: [float(x) for x in v] for k, v in q.items()}
                 best_result = result
                 best_episode = episode + 1
             if (episode + 1) % (args.eval_every * 4) == 0:
@@ -347,11 +406,13 @@ def train_one(seed, scenarios, args, levels=LEVELS, obstacle_corridor_half=None)
                     'best_score': best_score, 'best_episode': best_episode,
                     'states': len(policy), 'eval': result}), flush=True)
     policy = best_policy or {k: float(levels[int(np.argmax(v))]) for k, v in q.items()}
+    if not best_q:
+        best_q = {k: [float(x) for x in v] for k, v in q.items()}
     result = best_result or evaluate_policy(
         policy, scenarios, levels=levels,
         obstacle_corridor_half=obstacle_corridor_half)
     return {
-        'seed': seed, 'policy': policy, 'eval': result,
+        'seed': seed, 'policy': policy, 'q_values': best_q, 'eval': result,
         'best_episode': best_episode, 'best_score': best_score,
         'states': len(policy),
     }
@@ -400,6 +461,7 @@ def main():
         'levels': list(levels),
         'bins': POLICY_BINS,
         'policy': best['policy'],
+        'q_values': best['q_values'],
         'eval': best['eval'],
         'best_seed': best['seed'],
         'best_episode': best['best_episode'],
@@ -411,6 +473,7 @@ def main():
                 'states': run['states'],
                 'eval': run['eval'],
                 'policy': run['policy'],
+                'q_values': run['q_values'],
             } for run in runs
         },
         'training': {
