@@ -29,10 +29,10 @@ esac
 # Optional deployment overrides (no file edits needed):
 #   SENTRY_NAV_SPEED_POLICY=rl|rule (default rl)
 #   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20
-#   SENTRY_NAV_DUAL_LIDAR=1|0 (default 1: MID360S + T100)
+#   SENTRY_NAV_DUAL_LIDAR=1|0 (default 0: MID360S only; 1: MID360S + T100)
 speed_policy=${SENTRY_NAV_SPEED_POLICY:-rl}
 speed_levels=${SENTRY_NAV_SPEED_LEVELS:-0.0,0.15,0.30,0.50,0.80,1.20}
-dual_lidar=${SENTRY_NAV_DUAL_LIDAR:-1}
+dual_lidar=${SENTRY_NAV_DUAL_LIDAR:-0}
 t100_driver=${SENTRY_T100_DRIVER_DIR:-$HOME/t100_lidar_driver}
 export SENTRY_T100_DRIVER_DIR="$t100_driver"
 case "$dual_lidar" in

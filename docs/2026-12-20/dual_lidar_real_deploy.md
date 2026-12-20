@@ -39,8 +39,9 @@ T100 driver /t100/points (t100_link, 10 Hz)
 ```
 
 - MID360S 的 `/registered_scan`、`/cloud_no_self`、Point-LIO 与 small_gicp 输入不变。
-- `start_nav.sh` 默认 `SENTRY_NAV_DUAL_LIDAR=1` 启动 T100 驱动、近场适配器和
-  近场合并；`SENTRY_NAV_DUAL_LIDAR=0` 可回退到单雷达（近场检测仍保留）。
+- `start_nav.sh` 已切换默认 `SENTRY_NAV_DUAL_LIDAR=0`（单 MID360S 调试优先）；
+  需要双雷达时显式设置 `SENTRY_NAV_DUAL_LIDAR=1` 启动 T100 驱动、近场适配器和
+  近场合并。单雷达下 MID 近场检测仍保留。
 - `nav_preflight.py` 增加 `--dual-lidar` 检查：驱动可执行文件、解锁脚本、适配器
   脚本以及局部代价地图 `near_obstacle_cloud` 观测源。
 
