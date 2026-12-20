@@ -69,8 +69,8 @@ def config(share, mode='slam'):
     follow = controller['FollowPath']
     require(follow['inner_plugin'] == 'nav2_mppi_controller::MPPIController'
             and follow['plugin'] == 'goal_approach_controller::GoalApproachController'
-            and follow['vx_max'] == follow['vy_max'] == 0.5
-            and follow['vx_min'] == follow['vy_min'] == -0.5
+            and follow['vx_max'] == follow['vy_max'] == 1.2
+            and follow['vx_min'] == follow['vy_min'] == -1.2
             and follow['time_steps'] == 30 and follow['batch_size'] == 600
             and controller['general_goal_checker']['xy_goal_tolerance'] == .15
             and controller['progress_checker']['required_movement_radius'] == .25
@@ -134,8 +134,8 @@ def validate_pipeline(merged, mode='slam'):
             and transform['output_cmd_vel_topic'] == '/cmd_vel_raw'
             and transform['init_spin_speed'] == 0. and not transform['always_spin']
             and transform.get('base_frame_mode') == 'gimbal'
-            and smoother['max_velocity'][:2] == [0.5, 0.5]
-            and smoother['min_velocity'][:2] == [-0.5, -0.5],
+            and smoother['max_velocity'][:2] == [1.2, 1.2]
+            and smoother['min_velocity'][:2] == [-1.2, -1.2],
             '速度话题、平滑器或默认自转配置不匹配')
     slam = merged['slam_toolbox']['ros__parameters']
     scan = merged['pointcloud_to_laserscan']['ros__parameters']
@@ -160,19 +160,26 @@ def main(args=None):
     require(hasattr(importlib.import_module('sentry_robot_comm.imu_frame_rotator'), 'ImuFrameRotator'),
             'IMU 旋转类不可用')
     for name in ('pointcloud_self_filter.py', 'chassis_drive.py', 'nav_relay.py', 'nav_sensor_spin.py',
-                 'context_speed_limiter.py',
+                 'context_speed_limiter.py', 'near_obstacle_detector.py',
                  'navigation_diagnostics/nav_health.py', 'navigation_diagnostics/nav_processes.py'):
         path = tools/name
         require(path.is_file(), '缺失脚本 ' + name)
         compile(path.read_bytes(), str(path), 'exec')
-    policy_path = tools/'speed_policy.json'
-    require(policy_path.is_file(), '缺失速度策略文件 speed_policy.json')
+    policy_path = tools/'speed_policy_1p2.json'
+    require(policy_path.is_file(), '缺失速度策略文件 speed_policy_1p2.json')
     policy = json.loads(policy_path.read_text())
     policy_levels = policy.get('levels')
+    q_values = policy.get('q_values')
     require(isinstance(policy.get('policy'), dict) and policy['policy']
             and isinstance(policy_levels, list) and len(policy_levels) >= 2
-            and all(isinstance(v, (int, float)) and 0 <= v <= 2.0 for v in policy_levels)
-            and policy_levels[-1] == 2.0 and isinstance(policy.get('bins'), dict),
+            and all(isinstance(v, (int, float)) and 0 <= v <= 1.2 + 1e-9
+                    for v in policy_levels)
+            and policy_levels[-1] == 1.2 and isinstance(policy.get('bins'), dict)
+            and isinstance(q_values, dict) and q_values
+            and set(q_values) == set(policy['policy'])
+            and all(isinstance(row, list) and len(row) == len(policy_levels)
+                    and all(isinstance(v, (int, float)) for v in row)
+                    for row in q_values.values()),
             '速度策略文件无效')
     packages = ('pb2025_nav_bringup', 'fake_vel_transform', 'goal_approach_controller',
                 'loam_interface', 'sensor_scan_generation')

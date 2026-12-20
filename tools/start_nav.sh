@@ -28,9 +28,9 @@ esac
 
 # Optional deployment overrides (no file edits needed):
 #   SENTRY_NAV_SPEED_POLICY=rl|rule (default rl)
-#   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50
+#   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20
 speed_policy=${SENTRY_NAV_SPEED_POLICY:-rl}
-speed_levels=${SENTRY_NAV_SPEED_LEVELS:-0.0,0.15,0.30,0.50}
+speed_levels=${SENTRY_NAV_SPEED_LEVELS:-0.0,0.15,0.30,0.50,0.80,1.20}
 if [[ $action != stop && $action != status ]]; then
     case "$speed_policy" in
         rl|rule) ;;
@@ -40,13 +40,13 @@ if [[ $action != stop && $action != status ]]; then
 import sys
 try:
     vals = sorted({float(x) for x in sys.argv[1].split(",")})
-    if not vals or vals[0] < 0 or vals[-1] <= 0 or vals[-1] > 0.5 + 1e-9:
+    if not vals or vals[0] < 0 or vals[-1] <= 0 or vals[-1] > 1.2 + 1e-9:
         raise ValueError
     print(",".join(f"{v:.3f}" for v in vals))
 except Exception:
     raise SystemExit(1)
 ' "$speed_levels")"; then
-        echo 'SENTRY_NAV_SPEED_LEVELS 无效（需 0~0.5 的逗号分隔数值）。' >&2
+        echo 'SENTRY_NAV_SPEED_LEVELS 无效（需 0~1.2 的逗号分隔数值）。' >&2
         exit 2
     fi
 fi
@@ -169,6 +169,11 @@ spawn driver ros2 launch standard_robot_pp_ros2 standard_robot_pp_ros2.launch.py
 sleep 1.5
 verify_children
 spawn filter python3 "$tools/pointcloud_self_filter.py" --ros-args -p filter_ground:=true
+spawn near_detector python3 "$tools/near_obstacle_detector.py" --ros-args \
+    -r __node:=near_obstacle_detector \
+    -p input_topic:=/cloud_no_self \
+    -p output_topic:=/near_obstacle_cloud
+verify_children
 # Tuned rule/RL speed policy: controller -> smoother -> context_speed_limiter
 # -> fake_vel_transform -> relay. Hard obstacle/recovery caps stay inside node.
 speed_limit_args=(
@@ -187,9 +192,18 @@ speed_limit_args=(
     -p corridor_half_width:=0.600000
     -p obstacle_corridor_half_width:=0.300000
     -p lookahead:=1.200000
+    -p near_cloud_topic:=/near_obstacle_cloud
+    -p near_timeout:=0.500000
+    -p lateral_warn_range:=0.800000
+    -p lateral_stop_clear:=0.350000
 )
 if [[ $speed_policy == rl ]]; then
-    speed_limit_args+=(-p "policy_file:=$tools/speed_policy.json")
+    speed_limit_args+=(
+        -p "policy_file:=$tools/speed_policy_1p2.json"
+        -p continuous_target:=true
+        -p policy_temperature:=0.050000
+        -p jerk_limit:=8.000000
+    )
 fi
 spawn speedlimit python3 "$tools/context_speed_limiter.py" --ros-args \
     -r __node:=context_speed_limiter \
@@ -232,7 +246,7 @@ timeout 25s python3 "$tools/navigation_diagnostics/nav_health.py" --startup | te
 verify_children
 spawn observer python3 "$tools/navigation_diagnostics/chassis_observer.py"
 spawn relay python3 "$tools/nav_relay.py" --ros-args -p mode:=none \
-    -p world_hold:=false -p max_linear_speed:=0.5 -p linear_command_scale:=0.70 \
+    -p world_hold:=false -p max_linear_speed:=1.2 -p linear_command_scale:=0.70 \
     -p spin_rate:=3.0 -p max_total_wz:=3.0
 sleep 2
 verify_children
@@ -251,6 +265,6 @@ if [[ $action == map ]]; then
 else
     echo '导航已激活。'
 fi
-echo "速度限制器已启用：policy=$speed_policy，档位=[$speed_levels] m/s。"
+echo "速度限制器已启用：policy=$speed_policy（单雷达 1.2 m/s 策略与近场探测），档位=[$speed_levels] m/s。"
 echo '小陀螺自转（tracking==2，约 3 rad/s）与底盘观测已启用；云台保持当前朝向。'
 echo '运动前须另行确认地图覆盖和现场安全；bash ~/start_nav.sh stop 停止，发送 /cmd_mode_request=0 可关闭自转。'
