@@ -101,6 +101,11 @@ def config(share, mode='slam'):
     require(merged['bt_navigator']['ros__parameters']['robot_base_frame'] == 'gimbal_yaw_fake'
             and merged['behavior_server']['ros__parameters']['robot_base_frame'] == 'gimbal_yaw_fake',
             '导航基准帧不匹配')
+    local_cm = merged['local_costmap']['local_costmap']['ros__parameters']
+    local_sources = local_cm['intensity_voxel_layer'].get('observation_sources', '')
+    require('terrain_map' in local_sources.split()
+            and 'near_obstacle_cloud' in local_sources.split(),
+            '局部代价地图缺少近场障碍观测源 near_obstacle_cloud')
     behavior = merged['behavior_server']['ros__parameters']
     require(behavior['backup']['plugin'] == 'pb_nav2_behaviors/BackUpFreeSpace'
             and behavior.get('escape_free_threshold') == 10.0
@@ -161,10 +166,21 @@ def main(args=None):
             'IMU 旋转类不可用')
     for name in ('pointcloud_self_filter.py', 'chassis_drive.py', 'nav_relay.py', 'nav_sensor_spin.py',
                  'context_speed_limiter.py', 'near_obstacle_detector.py',
+                 't100_cloud_adapter.py',
                  'navigation_diagnostics/nav_health.py', 'navigation_diagnostics/nav_processes.py'):
         path = tools/name
         require(path.is_file(), '缺失脚本 ' + name)
         compile(path.read_bytes(), str(path), 'exec')
+    if args.dual_lidar:
+        driver = Path(os.environ.get('SENTRY_T100_DRIVER_DIR',
+                                     str(Path.home() / 't100_lidar_driver')))
+        exe = driver / 'install/mid360_agras_ros/lib/mid360_agras_ros/mid360_agras_node'
+        require(exe.is_file() and os.access(exe, os.X_OK),
+                '缺少 T100 驱动可执行文件 ' + str(exe))
+        require((driver / 'tools/mid360_fov.py').is_file(),
+                '缺少 T100 全周/采样解锁工具 ' + str(driver / 'tools/mid360_fov.py'))
+        require((tools / 't100_driver.sh').is_file(), '缺失 T100 启动脚本 t100_driver.sh')
+        require(shutil.which('bash') is not None, '缺失 bash')
     policy_path = tools/'speed_policy_1p2.json'
     require(policy_path.is_file(), '缺失速度策略文件 speed_policy_1p2.json')
     policy = json.loads(policy_path.read_text())
@@ -240,6 +256,8 @@ def parse_args():
     parser.add_argument('--mode', choices=('slam', 'map'), default='slam')
     parser.add_argument('--map', dest='map_yaml', default='')
     parser.add_argument('--prior-pcd', dest='prior_pcd', default='')
+    parser.add_argument('--dual-lidar', action=argparse.BooleanOptionalAction,
+                        default=True, help='check T100 dual-lidar driver files')
     return parser.parse_args()
 
 

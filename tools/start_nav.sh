@@ -29,8 +29,16 @@ esac
 # Optional deployment overrides (no file edits needed):
 #   SENTRY_NAV_SPEED_POLICY=rl|rule (default rl)
 #   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20
+#   SENTRY_NAV_DUAL_LIDAR=1|0 (default 1: MID360S + T100)
 speed_policy=${SENTRY_NAV_SPEED_POLICY:-rl}
 speed_levels=${SENTRY_NAV_SPEED_LEVELS:-0.0,0.15,0.30,0.50,0.80,1.20}
+dual_lidar=${SENTRY_NAV_DUAL_LIDAR:-1}
+t100_driver=${SENTRY_T100_DRIVER_DIR:-$HOME/t100_lidar_driver}
+export SENTRY_T100_DRIVER_DIR="$t100_driver"
+case "$dual_lidar" in
+    0|1) ;;
+    *) echo 'SENTRY_NAV_DUAL_LIDAR 仅支持 1 或 0。' >&2; exit 2 ;;
+esac
 if [[ $action != stop && $action != status ]]; then
     case "$speed_policy" in
         rl|rule) ;;
@@ -107,11 +115,16 @@ if [[ $action == map ]]; then
         map_yaml="$share/map/reality/$map_selection.yaml"
         prior_pcd="$share/pcd/reality/$map_selection.pcd"
     fi
-    python3 "$tools/navigation_diagnostics/nav_preflight.py" --mode map \
-        --map "$map_yaml" --prior-pcd "$prior_pcd"
+    preflight_args=(--mode map --map "$map_yaml" --prior-pcd "$prior_pcd")
 else
-    python3 "$tools/navigation_diagnostics/nav_preflight.py"
+    preflight_args=()
 fi
+if [[ $dual_lidar == 1 ]]; then
+    preflight_args+=(--dual-lidar)
+else
+    preflight_args+=(--no-dual-lidar)
+fi
+python3 "$tools/navigation_diagnostics/nav_preflight.py" "${preflight_args[@]}"
 if [[ $action == check ]]; then exit 0; fi
 
 if ! managed_processes check; then
@@ -169,10 +182,16 @@ spawn driver ros2 launch standard_robot_pp_ros2 standard_robot_pp_ros2.launch.py
 sleep 1.5
 verify_children
 spawn filter python3 "$tools/pointcloud_self_filter.py" --ros-args -p filter_ground:=true
+if [[ $dual_lidar == 1 ]]; then
+    spawn t100_driver bash "$tools/t100_driver.sh"
+fi
+near_args=(-p input_topic:=/cloud_no_self -p output_topic:=/near_obstacle_cloud)
+if [[ $dual_lidar == 1 ]]; then
+    near_args+=(-p extra_topic:=/t100/cloud_odom -p source_timeout:=0.500000)
+fi
 spawn near_detector python3 "$tools/near_obstacle_detector.py" --ros-args \
     -r __node:=near_obstacle_detector \
-    -p input_topic:=/cloud_no_self \
-    -p output_topic:=/near_obstacle_cloud
+    "${near_args[@]}"
 verify_children
 # Tuned rule/RL speed policy: controller -> smoother -> context_speed_limiter
 # -> fake_vel_transform -> relay. Hard obstacle/recovery caps stay inside node.
@@ -244,6 +263,12 @@ done
 if (( i == 60 )); then echo "导航激活超时，查看 $run/navigation.log" >&2; exit 1; fi
 timeout 25s python3 "$tools/navigation_diagnostics/nav_health.py" --startup | tee "$run/health.json"
 verify_children
+if [[ $dual_lidar == 1 ]]; then
+    spawn t100_adapter python3 "$tools/t100_cloud_adapter.py" --ros-args \
+        -r __node:=t100_cloud_adapter \
+        -p input_topic:=/t100/points \
+        -p output_topic:=/t100/cloud_odom
+fi
 spawn observer python3 "$tools/navigation_diagnostics/chassis_observer.py"
 spawn relay python3 "$tools/nav_relay.py" --ros-args -p mode:=none \
     -p world_hold:=false -p max_linear_speed:=1.2 -p linear_command_scale:=0.70 \
@@ -265,6 +290,6 @@ if [[ $action == map ]]; then
 else
     echo '导航已激活。'
 fi
-echo "速度限制器已启用：policy=$speed_policy（单雷达 1.2 m/s 策略与近场探测），档位=[$speed_levels] m/s。"
+echo "速度限制器已启用：policy=$speed_policy，档位=[$speed_levels] m/s；近场探测已启用；双雷达=${dual_lidar}。"
 echo '小陀螺自转（tracking==2，约 3 rad/s）与底盘观测已启用；云台保持当前朝向。'
 echo '运动前须另行确认地图覆盖和现场安全；bash ~/start_nav.sh stop 停止，发送 /cmd_mode_request=0 可关闭自转。'

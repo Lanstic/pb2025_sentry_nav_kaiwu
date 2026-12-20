@@ -117,6 +117,25 @@ def select_mppi_params(context, config_dir):
                 ],
             )
         )
+        # 27sentry_v2 CAD mount for the T100 (Agras) lidar: gimbal-aligned
+        # ground-projected origin, rotated +45 deg about X.
+        actions.append(
+            Node(
+                package="tf2_ros",
+                executable="static_transform_publisher",
+                name="t100_mount_tf",
+                arguments=[
+                    "--x", "-0.036123713595796",
+                    "--y", "-0.14911038120197",
+                    "--z", "0.32979172356305",
+                    "--roll", "0.78539816339745",
+                    "--pitch", "0.0",
+                    "--yaw", "0.0",
+                    "--frame-id", scan_params["robot_base_frame"],
+                    "--child-frame-id", "t100_link",
+                ],
+            )
+        )
     if pad_slam:
         actions.append(Node(
             package="pb2025_nav_bringup",
