@@ -35,6 +35,37 @@ class Checks(unittest.TestCase):
         np.testing.assert_allclose(xyz, [[.55, .15, .42], [0., 5.4, .42], [0., .15, 0]], atol=.02)
         self.assertEqual(list(counts), [1, 1, 0])
 
+    def test_t100_scan_uses_mount_and_block_mask(self):
+        w = World('open', self.file)
+        states = np.zeros((11, 8))
+        dirs = np.array([[0.9, 0., -np.sqrt(1. - .81)], [1., 0., 0.], [0., 1., 0.]])
+        block = np.array([False, False, True])
+        (_, xyz, _), _ = w.scan_t100(states, dirs, block,
+                                     np.random.default_rng(3), False, 0.0)
+        self.assertEqual(len(xyz), 2)
+        # Horizontal +X ray starts at the T100 mount (-36, -149, 330 mm) and
+        # reaches the east wall at x=6.0; the blocked +Y ray is removed.
+        np.testing.assert_allclose(xyz[1], [6.0, -.14911038, .32979172], atol=.03)
+        self.assertAlmostEqual(float(xyz[0, 2]), 0.0, delta=.02)
+        # Floor hit keeps the ray direction from the T100 mount origin.
+        self.assertGreater(float(xyz[0, 0]), .5)
+        self.assertAlmostEqual(float(xyz[0, 1]), -.14911038, delta=.02)
+
+    def test_load_t100_cache_offsets(self):
+        from scene import load_t100_cache
+        with tempfile.TemporaryDirectory() as d:
+            np.savez(Path(d) / 'full.npz',
+                     dirs=np.array([[1., 0., 0.], [0., 1., 0.],
+                                    [0., 0., 1.], [0., 0., -1.]], dtype='f4'),
+                     offset=np.array([0, 2, 4]),
+                     block=np.array([0, 1, 0, 0], dtype='u1'))
+            cache = load_t100_cache(d, 'full')
+            self.assertEqual(cache['frames'], 2)
+            self.assertEqual(len(cache['dirs']), 4)
+            self.assertTrue(bool(cache['block'][1]))
+            with self.assertRaises(FileNotFoundError):
+                load_t100_cache(d, 'missing')
+
     def test_chain_scene_offsets(self):
         w = World('chain_obstacle', self.file)
         self.assertLess(min(w.distance(*w.path.T)-.4), 0.)

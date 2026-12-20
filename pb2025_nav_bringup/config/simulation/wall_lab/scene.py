@@ -12,8 +12,25 @@ CASES = ('parallel', 'oblique', 'inner', 'outer', 'spin', 'plane', 'gap', 'tight
 # power2 global_costmap. Its one-metre outer strip is unknown.
 GLOBAL = np.array([-10.3384076, -1.70986515, 10.2615927, 6.59013497])
 RADIUS = .4
+# Legacy MID360S mount retained for the existing single-radar chain.
 MOUNT = np.array([0., .15, .42])
+# Mounts from 27sentry_v2 CAD (base_footprint -> sensor reference, metres).
+MID_URDF_MOUNT = np.array([.009894623449304196, .14074051419971997, .3638060470527799])
+T100_MOUNT = np.array([-.03612371359579597, -.14911038120196998, .3297917235630499])
+DEFAULT_T100_CACHE = Path('/home/whiper/27sentry_v2_ros2/dual_lidar_gazebo/cache')
 GRID = (np.arange(100) - 49.5)*.05
+
+
+def load_t100_cache(directory, mode='full'):
+    """Load the T100 ray-direction template (body frame, mount rotation applied)."""
+    path = Path(directory) / f'{mode}.npz'
+    if not path.is_file():
+        raise FileNotFoundError(f'T100 scan cache not found: {path}')
+    with np.load(path) as data:
+        return dict(dirs=data['dirs'].astype(float),
+                    offset=data['offset'].astype(int),
+                    block=data['block'].astype(bool),
+                    frames=len(data['offset']) - 1)
 
 
 def wrap(x):
@@ -164,23 +181,32 @@ class World:
         return np.select([r <= .025, r <= .4, r <= .85],
                          [254, 253, 252*np.exp(-4*(r-.4))], 0).astype('u1')
 
-    def scan(self, states, pattern, rng, degraded, noise_scale=1.0, sim_time=0.0):
-        # The archived XYZ directions are already rotated by the SDK. Only
-        # remove the old translation, never apply the installation rotation twice.
-        dt, dx, dy, dz, lines = pattern
+    def _scan_rays(self, states, dt, dx, dy, dz, mount, rng, degraded,
+                   noise_scale=1.0, sim_time=0.0, block=None, lines=None):
+        # Directions are already expressed in the gimbal/body frame (mount
+        # rotation applied by the scan source). mount is the sensor origin in
+        # that frame; the robot pose supplies yaw and translation.
+        dx = np.asarray(dx, dtype=float)
+        dy = np.asarray(dy, dtype=float)
+        dz = np.asarray(dz, dtype=float)
+        dt = np.asarray(dt, dtype=float)
         if self.lidar_pitch_offset:
             pitch = np.deg2rad(self.lidar_pitch_offset)
             cp, sp = np.cos(pitch), np.sin(pitch)
             dx, dz = cp * dx + sp * dz, -sp * dx + cp * dz
-        yaw = np.unwrap(states[:, 3])+states[:, 7]
+        yaw = np.unwrap(states[:, 3]) + states[:, 7]
         t = dt*1e-9
         stamps = np.arange(11)*.005
         angle = np.interp(t, stamps, yaw)
-        x = np.interp(t, stamps, states[:, 1]) - MOUNT[1]*np.sin(angle)
-        y = np.interp(t, stamps, states[:, 2]) + MOUNT[1]*np.cos(angle)
+        px = np.interp(t, stamps, states[:, 1])
+        py = np.interp(t, stamps, states[:, 2])
+        mount = np.asarray(mount, dtype=float)
+        x = px + mount[0]*np.cos(angle) - mount[1]*np.sin(angle)
+        y = py + mount[0]*np.sin(angle) + mount[1]*np.cos(angle)
+        z0 = float(mount[2])
         u, v = rotate(dx, dy, angle)
         with np.errstate(divide='ignore', invalid='ignore'):
-            dist = np.where(dz < 0, -MOUNT[2]/dz, (3-MOUNT[2])/dz)
+            dist = np.where(dz < 0, -z0/dz, (3-z0)/dz)
             axis = np.full(len(dt), 2)
             for a, b, c, d in self.boxes:
                 t1, t2 = (a-x)/u, (c-x)/u
@@ -205,7 +231,7 @@ class World:
                         return np.minimum(t1, t2), np.maximum(t1, t2)
                     tx0, tx1 = slab(x, u, a, c)
                     ty0, ty1 = slab(y, v, b, d)
-                    tz0, tz1 = slab(MOUNT[2], dz, 0., h)
+                    tz0, tz1 = slab(z0, dz, 0., h)
                     enter = np.maximum.reduce([tx0, ty0, tz0])
                     leave = np.minimum.reduce([tx1, ty1, tz1])
                     hits = (enter > 0) & (enter <= leave) & (enter < dist)
@@ -214,16 +240,40 @@ class World:
                     dist[hits] = enter[hits]
         incidence = np.abs(np.choose(axis, [u, v, dz]))
         keep = (dist > .10) & (rng.random(len(dt)) < np.clip(incidence*5, .1, .985))
+        if block is not None:
+            keep &= ~np.asarray(block, dtype=bool)
         if degraded:
             keep &= (axis == 2) | ((axis == 0) & (u > 0))
-        r = dist+rng.normal(size=len(dt))*(.008+.008*(1-incidence))*noise_scale
-        xyz = np.stack([dx*r, dy*r, dz*r], axis=1)+MOUNT
+        r = dist + rng.normal(size=len(dt))*(.008+.008*(1-incidence))*noise_scale
+        xyz = np.stack([dx*r, dy*r, dz*r], axis=1) + mount
         # Floor/ceiling intersections are exactly z=0/3; remove round-off
         # below the base plane so the production z>=0 cylinder check sees them.
         xyz[np.abs(xyz[:, 2]) < 1e-12, 2] = 0.
         valid = keep & (np.linalg.norm(xyz, axis=1) >= .5)
         counts = np.bincount(axis[valid], minlength=3)
+        if lines is None:
+            lines = np.zeros(len(dt))
         return (dt[keep], xyz[keep], lines[keep]), counts
+
+    def scan(self, states, pattern, rng, degraded, noise_scale=1.0, sim_time=0.0):
+        # The archived XYZ directions are already rotated by the SDK. Only
+        # remove the old translation, never apply the installation rotation twice.
+        dt, dx, dy, dz, lines = pattern
+        return self._scan_rays(states, dt, dx, dy, dz, MOUNT, rng, degraded,
+                               noise_scale, sim_time, lines=lines)
+
+    def scan_t100(self, states, dirs, block, rng, degraded, noise_scale=1.0,
+                  sim_time=0.0, mount=T100_MOUNT):
+        """Simulate one T100 scan from cached body-frame ray directions.
+
+        The T100 bench capture is aggregated in 50 ms frames, so all rays are
+        evaluated at the end of the same 50 ms window used for the MID360S pair.
+        """
+        dirs = np.asarray(dirs, dtype=float)
+        dt = np.full(len(dirs), 50_000_000.0)
+        return self._scan_rays(states, dt, dirs[:, 0], dirs[:, 1], dirs[:, 2],
+                               mount, rng, degraded, noise_scale, sim_time,
+                               block=block)
 
 
 def patterns(path, limit=330, offset=10):

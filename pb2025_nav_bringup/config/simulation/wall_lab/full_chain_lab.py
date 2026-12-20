@@ -42,7 +42,8 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState, LaserScan, PointCloud2, PointField
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
-from scene import RADIUS, World, patterns, rotate, wrap
+from scene import (DEFAULT_T100_CACHE, RADIUS, World, load_t100_cache,
+                   patterns, rotate, wrap)
 from native import Arena
 from slam_map import PROJECT_Z_MAX, PROJECT_Z_MIN, transform_points
 
@@ -276,6 +277,13 @@ class FullChain(Node):
         self.leg_started_sim_time = None
         self.first_goal_sent_at = None
         self.rng = np.random.default_rng(opt.seed)
+        self.dual_lidar = bool(getattr(opt, 'dual_lidar', False))
+        self.t100 = None
+        self.t100_index = 0
+        self.t100_points = []
+        if self.dual_lidar:
+            cache_dir = getattr(opt, 't100_cache_dir', None) or DEFAULT_T100_CACHE
+            self.t100 = load_t100_cache(cache_dir, getattr(opt, 't100_mode', 'full'))
         raw_patterns = list(patterns(opt.bag, limit=470, offset=10))
         # Adjacent bag messages cover complementary half-FOVs. Merge each
         # pair into one full-FOV scan using only the real recorded rays.
@@ -287,6 +295,7 @@ class FullChain(Node):
         self.state_hist = [self.state.copy()]
         self.odom_delay_s = max(0., float(getattr(opt, 'odom_delay_ms', 0.)) / 1000.)
         self.world = world
+        # T100 cache is loaded above; world geometry is shared by both sensors.
         self.dynamic_collisions = 0
         self.min_dynamic_clearance = float('inf')
         self.arena = Arena(str(world_file_for(opt.out_scene)))
@@ -543,7 +552,26 @@ class FullChain(Node):
                 states, pattern, self.rng, False, self.opt.scan_noise_scale,
                 sim_time=self.dynamic_time())
             parts.append(scan[1])
-        pts = np.vstack(parts)[::self.opt.scan_stride]
+        mid_pts = np.vstack(parts)[::self.opt.scan_stride]
+        if self.dual_lidar and self.t100 is not None:
+            frame = self.t100_index % self.t100['frames']
+            self.t100_index += 1
+            start, end = self.t100['offset'][frame:frame+2]
+            dirs = self.t100['dirs'][start:end]
+            block = self.t100['block'][start:end]
+            stride = max(1, int(getattr(self.opt, 't100_stride', 1) or 1))
+            if stride > 1:
+                dirs = dirs[::stride]
+                block = block[::stride]
+            t100_scan, _ = self.world.scan_t100(
+                states, dirs, block, self.rng, False, self.opt.scan_noise_scale,
+                sim_time=self.dynamic_time())
+            self.t100_points.append(int(len(t100_scan[1])))
+            if len(self.t100_points) > 2000:
+                self.t100_points = self.t100_points[-2000:]
+            pts = np.vstack([mid_pts, t100_scan[1]])
+        else:
+            pts = mid_pts
         if self.opt.publish_raw:
             cloud_pts = pts
         else:
@@ -1268,6 +1296,10 @@ def summarize(node, opt, world, path, goal, params_file):
             np.array([node.plan.poses[-1].pose.position.x,
                       node.plan.poses[-1].pose.position.y])-goal)),
     )
+    metrics['dual_lidar'] = bool(getattr(opt, 'dual_lidar', False))
+    metrics['t100_mode'] = getattr(opt, 't100_mode', None) if getattr(opt, 'dual_lidar', False) else None
+    metrics['t100_points_mean'] = float(np.mean(node.t100_points)) if node.t100_points else None
+    metrics['t100_points_max'] = int(np.max(node.t100_points)) if node.t100_points else None
     dynamic_ok = (getattr(opt, 'dynamic_scenario', 'none') == 'none' or
                   (metrics['dynamic_collisions'] == 0 and
                    metrics['min_dynamic_clearance_m'] is not None and
@@ -1475,6 +1507,15 @@ if __name__ == '__main__':
     ap.add_argument('--dynamic-start', type=float, default=1.5)
     ap.add_argument('--lidar-pitch-offset', type=float, default=0.0,
                     help='additional single-lidar pitch in degrees (negative tilts downward)')
+    ap.add_argument('--dual-lidar', action=argparse.BooleanOptionalAction,
+                    default=False,
+                    help='fuse the T100 ray cache (from 27sentry_v2) with MID360S')
+    ap.add_argument('--t100-cache-dir', type=Path, default=DEFAULT_T100_CACHE,
+                    help='directory containing full.npz/boot.npz T100 ray caches')
+    ap.add_argument('--t100-mode', choices=('full', 'boot'), default='full',
+                    help='T100 bench capture mode template to replay')
+    ap.add_argument('--t100-stride', type=int, default=8,
+                    help='subsample factor for T100 rays per scan frame')
     ap.add_argument('--near-detector', action=argparse.BooleanOptionalAction,
                     default=False,
                     help='launch lightweight near-field obstacle detector')
