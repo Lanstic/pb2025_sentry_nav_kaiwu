@@ -1,0 +1,7 @@
+<library path="pb_minimum_snap_smoother">
+  <class name="pb_minimum_snap_smoother::MinimumSnapSmoother"
+         type="pb_minimum_snap_smoother::MinimumSnapSmoother"
+         base_class_type="nav2_core::Smoother">
+    <description>MinimumSnap trajectory smoother with square safe corridor</description>
+  </class>
+</library>

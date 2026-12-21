@@ -73,21 +73,29 @@ def config(share, mode='slam'):
             and follow['vx_min'] == follow['vy_min'] == -1.2
             and follow['time_steps'] == 30 and follow['batch_size'] == 600
             and controller['general_goal_checker']['xy_goal_tolerance'] == .15
+            and controller['progress_checker']['plugin'] ==
+            'goal_approach_controller::GoalBlockedProgressChecker'
             and controller['progress_checker']['required_movement_radius'] == .25
             and controller['progress_checker']['movement_time_allowance'] == 4.0
+            and controller['progress_checker'].get('goal_blocked_topic') == '/goal_blocked'
             and follow.get('proactive_escape_cost') == 130.0
             and follow.get('proactive_escape_free_threshold') == 10.0
-            and follow.get('proactive_escape_speed') == .8,
+            and follow.get('proactive_escape_speed') == .8
+            and follow.get('goal_occupied_cost') == 250.0
+            and follow.get('global_costmap_topic') == 'global_costmap/costmap_raw'
+            and follow.get('goal_blocked_topic') == '/goal_blocked',
             'MPPI 或到点配置不匹配')
     planner = merged['planner_server']['ros__parameters']['GridBased']
     grid = merged['global_costmap']['global_costmap']['ros__parameters']
     if mode == 'slam':
         require(planner['plugin'] == 'goal_approach_controller::ExactGoalPlanner'
+                and planner.get('goal_occupied_cost') == 250.0
                 and planner.get('allow_unknown') is False and grid['track_unknown_space']
                 and grid['static_layer']['map_topic'] == '<robot_namespace>/global_grid_input'
                 and grid['origin_x'] == grid['origin_y'] == -2.5, '全局地图配置不匹配')
     else:
         require(planner['plugin'] == 'goal_approach_controller::ExactGoalPlanner'
+                and planner.get('goal_occupied_cost') == 250.0
                 and planner.get('allow_unknown') is False and grid['track_unknown_space']
                 and grid['static_layer'].get('map_subscribe_transient_local') is True
                 and 'map_topic' not in grid['static_layer'], '先验地图全局地图配置不匹配')
@@ -95,7 +103,7 @@ def config(share, mode='slam'):
         cm = merged[name][name]['ros__parameters']
         require(cm['robot_base_frame'] == 'gimbal_yaw_fake'
                 and 'intensity_voxel_layer' in cm['plugins']
-                and cm['inflation_layer']['inflation_radius'] == .65
+                and cm['inflation_layer']['inflation_radius'] == .4
                 and cm['inflation_layer']['cost_scaling_factor'] == 3.0,
                 '代价地图配置不匹配')
     require(merged['bt_navigator']['ros__parameters']['robot_base_frame'] == 'gimbal_yaw_fake'

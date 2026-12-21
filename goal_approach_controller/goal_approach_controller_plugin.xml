@@ -12,4 +12,9 @@
          base_class_type="nav2_core::GlobalPlanner">
     <description>Retain the requested XY goal within a safe Theta* terminal cell.</description>
   </class>
+  <class name="goal_approach_controller::GoalBlockedProgressChecker"
+         type="goal_approach_controller::GoalBlockedProgressChecker"
+         base_class_type="nav2_core::ProgressChecker">
+    <description>Pause the progress timeout while the goal cell is occupied and the robot is holding still.</description>
+  </class>
 </library>

@@ -148,6 +148,7 @@ echo "本次日志 $run"
 trap 'stop_owned || true' EXIT
 trap 'exit 130' INT TERM HUP
 
+spawned_pid=
 spawn() {
     local label=$1 pid born
     shift
@@ -156,6 +157,36 @@ spawn() {
     pid=$!
     born=$(awk '{print $22}' "/proc/$pid/stat")
     printf '%s %s %s\n' "$label" "$pid" "$born" >> "$state/pids"
+    spawned_pid=$pid
+}
+prune_pids() {
+    local label pid born tmp="$state/pids.tmp"
+    : > "$tmp"
+    while read -r label pid born; do
+        [[ -n "$label" && "$pid" =~ ^[0-9]+$ && "$born" =~ ^[0-9]+$ ]] || continue
+        if alive "$pid" "$born"; then
+            printf '%s %s %s\n' "$label" "$pid" "$born" >> "$tmp"
+        fi
+    done < "$state/pids"
+    mv "$tmp" "$state/pids"
+}
+stop_navigation_group() {
+    local pid="$1" i
+    [[ -n "$pid" ]] || return 0
+    # Navigation is started with setsid, so the launch PID is the session
+    # and process-group leader for all Nav2/sensor nodes in that launch.
+    kill -INT -- "-$pid" 2>/dev/null || true
+    for ((i=0; i<80; i++)); do
+        kill -0 -- "-$pid" 2>/dev/null || return 0
+        sleep 0.25
+    done
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    for ((i=0; i<20; i++)); do
+        kill -0 -- "-$pid" 2>/dev/null || return 0
+        sleep 0.25
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    sleep 0.5
 }
 verify_children() {
     local label pid born
@@ -182,9 +213,6 @@ spawn driver ros2 launch standard_robot_pp_ros2 standard_robot_pp_ros2.launch.py
 sleep 1.5
 verify_children
 spawn filter python3 "$tools/pointcloud_self_filter.py" --ros-args -p filter_ground:=true
-if [[ $dual_lidar == 1 ]]; then
-    spawn t100_driver bash "$tools/t100_driver.sh"
-fi
 near_args=(-p input_topic:=/cloud_no_self -p output_topic:=/near_obstacle_cloud)
 if [[ $dual_lidar == 1 ]]; then
     near_args+=(-p extra_topic:=/t100/cloud_odom -p source_timeout:=0.500000)
@@ -240,7 +268,6 @@ nav_args=(slam:="$use_slam" use_mppi:=True mppi_profile:=chassis use_composition
 if [[ $action == map ]]; then
     nav_args+=("map:=$map_yaml" "prior_pcd_file:=$prior_pcd")
 fi
-spawn navigation ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py "${nav_args[@]}"
 if [[ $action == map ]]; then
     # slam_launch normally starts the cloud->scan projector; prior-map
     # localization uses localization_launch, so start it here for nav2/health.
@@ -251,21 +278,70 @@ if [[ $action == map ]]; then
         --ros-args --params-file "$share/config/reality/nav2_params.yaml" \
         -r __node:=pointcloud_to_laserscan -r cloud_in:=cloud_no_self -r scan:=obstacle_scan
 fi
-for ((i=0;i<60;i++)); do
-    verify_children
-    if grep -qE '\[lifecycle_manager_navigation\].*Managed nodes are active' "$run/navigation.log"; then
-        if [[ $action == map ]]; then
-            grep -qE '\[lifecycle_manager_localization\].*Managed nodes are active' "$run/navigation.log" && break
-        else
-            grep -qE '\[lifecycle_manager_slam\].*Managed nodes are active' "$run/navigation.log" && break
+activation_timeout=${SENTRY_NAV_ACTIVATION_TIMEOUT:-60}
+nav_attempts=${SENTRY_NAV_START_ATTEMPTS:-3}
+nav_active=0
+nav_pid=
+for ((attempt=1; attempt<=nav_attempts; attempt++)); do
+    spawn navigation ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py "${nav_args[@]}"
+    nav_pid=$spawned_pid
+    attempt_ok=0
+    for ((i=0; i<activation_timeout; i++)); do
+        if ! verify_children; then
+            break
         fi
+        if grep -qE '\[lifecycle_manager_navigation\].*Managed nodes are active' "$run/navigation.log"; then
+            if [[ $action == map ]]; then
+                grep -qE '\[lifecycle_manager_localization\].*Managed nodes are active' "$run/navigation.log" && { attempt_ok=1; break; }
+            else
+                grep -qE '\[lifecycle_manager_slam\].*Managed nodes are active' "$run/navigation.log" && { attempt_ok=1; break; }
+            fi
+        fi
+        if grep -q 'failed to send response to /map_server/change_state' "$run/navigation.log"; then
+            echo "检测到 map_server lifecycle 服务响应超时，准备重启导航进程栈。" >&2
+            break
+        fi
+        sleep 1
+    done
+    if (( attempt_ok == 1 )); then
+        nav_active=1
+        break
     fi
-    sleep 1
+    if (( attempt < nav_attempts )); then
+        echo "导航激活失败（第 ${attempt}/${nav_attempts} 次），重启导航进程栈重试..." >&2
+        cp -f "$run/navigation.log" "$run/navigation.attempt${attempt}.log" 2>/dev/null || true
+        stop_navigation_group "$nav_pid"
+        prune_pids
+        sleep 2
+    fi
 done
-if (( i == 60 )); then echo "导航激活超时，查看 $run/navigation.log" >&2; exit 1; fi
-timeout 25s python3 "$tools/navigation_diagnostics/nav_health.py" --startup | tee "$run/health.json"
+if (( nav_active == 0 )); then
+    echo "导航激活超时，查看 $run/navigation.log" >&2
+    exit 1
+fi
+health_ok=0
+for h_attempt in 1 2; do
+    if timeout 25s python3 "$tools/navigation_diagnostics/nav_health.py" --startup | tee "$run/health.json"; then
+        health_ok=1
+        break
+    fi
+    if (( h_attempt < 2 )); then
+        echo "启动健康检查未通过（第 ${h_attempt}/2 次），2 秒后重试..." >&2
+        sleep 2
+    fi
+done
+if (( health_ok == 0 )); then
+    echo "启动健康检查失败，查看 $run/health.json" >&2
+    exit 1
+fi
 verify_children
 if [[ $dual_lidar == 1 ]]; then
+    # Start the second lidar only after the navigation lifecycle is healthy:
+    # its 17k-point frame stream during bringup can starve DDS/lifecycle
+    # service responses on the Jetson.
+    spawn t100_driver bash "$tools/t100_driver.sh"
+    sleep 0.5
+    verify_children
     spawn t100_adapter python3 "$tools/t100_cloud_adapter.py" --ros-args \
         -r __node:=t100_cloud_adapter \
         -p input_topic:=/t100/points \

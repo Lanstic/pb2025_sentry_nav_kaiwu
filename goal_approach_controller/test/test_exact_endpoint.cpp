@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "goal_approach_controller/exact_endpoint.hpp"
+#include "goal_approach_controller/goal_occupancy.hpp"
 
 namespace
 {
@@ -39,5 +40,25 @@ TEST(ExactEndpoint, OnlyChangesAnInCellSafeTerminalPoint)
   target.header.frame_id = "map";
   grid.setCost(2, 2, nav2_costmap_2d::NO_INFORMATION);
   EXPECT_FALSE(alignEndpoint(grid, path, target));
+}
+TEST(GoalOccupancy, DetectsBlockedCellsAndWaitingPath)
+{
+  using goal_approach_controller::isBlockedCellCost;
+  using goal_approach_controller::isWaitingPath;
+  using goal_approach_controller::kWaitingPathMarkerZ;
+  EXPECT_FALSE(isBlockedCellCost(0u, 250.0));
+  EXPECT_TRUE(isBlockedCellCost(250u, 250.0));
+  EXPECT_TRUE(isBlockedCellCost(253u, 250.0));
+  EXPECT_TRUE(isBlockedCellCost(254u, 250.0));
+  EXPECT_FALSE(isBlockedCellCost(255u, 250.0));
+
+  nav_msgs::msg::Path path;
+  EXPECT_FALSE(isWaitingPath(path));
+  path.poses.resize(2);
+  EXPECT_FALSE(isWaitingPath(path));
+  path.poses.front().pose.position.z = kWaitingPathMarkerZ;
+  EXPECT_TRUE(isWaitingPath(path));
+  path.poses.front().pose.position.z = 0.0;
+  EXPECT_FALSE(isWaitingPath(path));
 }
 }  // namespace

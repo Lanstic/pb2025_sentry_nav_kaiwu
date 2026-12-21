@@ -3,9 +3,12 @@ controller_server:
     odom_topic: odometry_fake
     min_y_velocity_threshold: 0.001
     progress_checker:
-      plugin: "nav2_controller::SimpleProgressChecker"
+      # Pause the progress timeout while the goal cell is occupied and the
+      # controller intentionally holds still instead of triggering recovery.
+      plugin: "goal_approach_controller::GoalBlockedProgressChecker"
       required_movement_radius: 0.25
       movement_time_allowance: 4.0
+      goal_blocked_topic: "/goal_blocked"
     # This profile replaces the complete checker block during the shallow merge.
     general_goal_checker:
       plugin: "nav2_controller::SimpleGoalChecker"
@@ -49,6 +52,11 @@ controller_server:
       proactive_escape_lookahead: 0.15
       proactive_escape_goal_tolerance: 0.05
       proactive_escape_max_radius: 1.5
+      # If the goal cell is occupied, hold still until it clears instead of
+      # running inflation escape / recovery.
+      goal_occupied_cost: 250.0
+      global_costmap_topic: "global_costmap/costmap_raw"
+      goal_blocked_topic: "/goal_blocked"
 
 fake_vel_transform:
   ros__parameters:
@@ -94,3 +102,6 @@ planner_server:
       w_euc_cost: 1.0
       w_traversal_cost: 10.0
       w_heuristic_cost: 1.0
+      # Return a marked waiting path instead of failing when the goal cell is
+      # occupied by an obstacle.
+      goal_occupied_cost: 250.0

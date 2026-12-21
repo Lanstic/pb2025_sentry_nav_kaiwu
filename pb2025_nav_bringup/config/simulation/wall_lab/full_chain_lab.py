@@ -74,6 +74,21 @@ def path_fraction(path, distance):
     return point_at_distance(path, distance)
 
 
+def make_goal_dynamic(opt, goal):
+    """Obstacle parked on the goal until --goal-block-s, then moved aside."""
+    speed = max(0.05, float(getattr(opt, 'dynamic_speed', 0.6)))
+    block_s = max(0.0, float(getattr(opt, 'goal_block_s', 10.0)))
+    gx, gy = float(goal[0]), float(goal[1])
+    leave_s = 3.0
+    waypoints = [
+        (0.0, gx, gy),
+        (block_s, gx, gy),
+        (block_s + leave_s / speed, gx, gy + leave_s),
+    ]
+    size = (0.6, 0.6, 0.9)
+    return {'waypoints': waypoints, 'size': size}
+
+
 def make_dynamic(opt):
     scenario = getattr(opt, 'dynamic_scenario', 'none')
     if scenario == 'none':
@@ -203,7 +218,7 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
     if nav_profile in ('b9', 'release'):
         # b9/release profile: smoother in the final velocity chain, 600x30
         # MPPI budget and the nav base frame gimbal_yaw_fake. The release
-        # profile keeps the release inflation radius/cost scale (0.65/3.0).
+        # profile keeps the release inflation radius/cost scale (0.40/3.0).
         fp = params['controller_server']['ros__parameters']['FollowPath']
         fp.update(
             time_steps=30, batch_size=600,
@@ -230,7 +245,7 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
                                              inflation_radius=0.70)
             else:
                 cm['inflation_layer'].update(cost_scaling_factor=3.0,
-                                             inflation_radius=0.65)
+                                             inflation_radius=0.4)
         params['fake_vel_transform']['ros__parameters'].update(
             input_cmd_vel_topic='cmd_vel_nav2_result',
             output_cmd_vel_topic='/cmd_vel_raw',
@@ -249,6 +264,28 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
     params.setdefault('controller_server', {}).setdefault('ros__parameters', {})
     if project_z_min is not None:
         params['pointcloud_to_laserscan']['ros__parameters']['min_height'] = project_z_min
+    if os.environ.get('WALL_SMOOTHER', '') == 'minimum_snap':
+        ss = params.setdefault('smoother_server', {}).setdefault('ros__parameters', {})
+        ss['smoother_plugins'] = ['minimum_snap_smoother']
+        ss['costmap_topic'] = 'global_costmap/costmap_raw'
+        ss['footprint_topic'] = 'global_costmap/published_footprint'
+        ss['minimum_snap_smoother'] = {
+            'plugin': 'pb_minimum_snap_smoother::MinimumSnapSmoother',
+            'obstacle_cost_threshold': float(os.environ.get('SNAP_COST_THRESHOLD', '200')),
+            'simplify_tolerance': float(os.environ.get('SNAP_TOL', '0.05')),
+            'control_spacing': float(os.environ.get('SNAP_SPACING', '0.6')),
+            'max_control_points': int(os.environ.get('SNAP_MAX_POINTS', '30')),
+            'max_speed': float(os.environ.get('SNAP_MAX_SPEED', '1.2')),
+            'max_acc': float(os.environ.get('SNAP_MAX_ACC', '4.5')),
+            'corridor_range': float(os.environ.get('SNAP_CORRIDOR', '2.5')),
+            'collision_iterations': int(os.environ.get('SNAP_ITERS', '4')),
+            'time_limit': float(os.environ.get('SNAP_TL', '1.0')),
+            'norm_time': os.environ.get('SNAP_NORM_TIME', '0') == '1',
+            'constrain_init_velocity': os.environ.get('SNAP_INIT_VEL', '0') == '1',
+        }
+        params['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'] = str(
+            ROOT / 'pb2025_nav_bringup/behavior_trees/'
+            'navigate_to_pose_w_replanning_and_smoothing.xml')
     path = out / 'params.yaml'
     path.write_text(yaml.safe_dump(params, sort_keys=False))
     return path
@@ -269,7 +306,14 @@ class FullChain(Node):
                      if raw_distances else [opt.goal_distance])
         if not distances or any(not math.isfinite(d) or d < 0. for d in distances):
             raise ValueError('waypoint distances must be finite and non-negative')
-        self.waypoints = [point_at_distance(path, d) for d in distances]
+        raw_goal_xy = getattr(opt, 'goal_xy', '') or ''
+        if raw_goal_xy.strip():
+            parts = [v.strip() for v in raw_goal_xy.split(',')]
+            if len(parts) != 2:
+                raise ValueError('goal_xy must be "x,y"')
+            self.waypoints = [np.array([float(parts[0]), float(parts[1])])]
+        else:
+            self.waypoints = [point_at_distance(path, d) for d in distances]
         self.goal = self.waypoints[-1]
         self.active_goal = self.waypoints[0]
         self.goal_idx = 0
@@ -875,10 +919,12 @@ def launch_nodes(opt, params_file, out):
     if getattr(opt, 'terrain_layer', False):
         spawn('terrain_analysis', [
             ros_exe('terrain_analysis', 'terrainAnalysis'),
-            '--ros-args', '--params-file', str(params_file)])
+            '--ros-args', '--params-file', str(params_file),
+            '-r', '__node:=terrain_analysis'])
         spawn('terrain_analysis_ext', [
             ros_exe('terrain_analysis_ext', 'terrainAnalysisExt'),
-            '--ros-args', '--params-file', str(params_file)])
+            '--ros-args', '--params-file', str(params_file),
+            '-r', '__node:=terrain_analysis_ext'])
     spawn('pointcloud_to_laserscan', [
         '/opt/ros/humble/lib/pointcloud_to_laserscan/pointcloud_to_laserscan_node',
         '--ros-args', '-r', '__node:=pointcloud_to_laserscan',
@@ -969,6 +1015,11 @@ def launch_nodes(opt, params_file, out):
     spawn('behavior_server', [
         ros_exe('nav2_behaviors', 'behavior_server'), '--ros-args',
         '--params-file', str(params_file), *remap])
+    smoother_enabled = os.environ.get('WALL_SMOOTHER', '') == 'minimum_snap'
+    if smoother_enabled:
+        spawn('smoother_server', [
+            ros_exe('nav2_smoother', 'smoother_server'), '--ros-args',
+            '--params-file', str(params_file)])
     spawn('velocity_smoother', [
         ros_exe('nav2_velocity_smoother', 'velocity_smoother'), '--ros-args',
         '--params-file', str(params_file),
@@ -976,10 +1027,11 @@ def launch_nodes(opt, params_file, out):
     spawn('bt_navigator', [
         ros_exe('nav2_bt_navigator', 'bt_navigator'), '--ros-args',
         '--params-file', str(params_file), '-r', 'cmd_vel:=cmd_vel_nav2_result'])
+    smoother_name = ',smoother_server' if smoother_enabled else ''
     manager_nodes = ('map_server,planner_server,controller_server,behavior_server,'
                      'velocity_smoother,bt_navigator' if localization else
                      'planner_server,controller_server,behavior_server,'
-                     'velocity_smoother,bt_navigator')
+                     'velocity_smoother,bt_navigator') + smoother_name
     spawn('manager', [
         ros_exe('nav2_lifecycle_manager', 'lifecycle_manager'), '--ros-args',
         '-p', 'autostart:=true', '-p', f'node_names:=[{manager_nodes}]'])
@@ -1321,7 +1373,19 @@ def run(opt):
     (out / 'roslog').mkdir()
     os.environ['ROS_LOG_DIR'] = str(out / 'roslog')
     world_file = out / 'world.sdf'
-    dynamic = make_dynamic(opt)
+    if getattr(opt, 'dynamic_scenario', 'none') == 'goal':
+        probe_world = World(
+            opt.scene, world_file, dynamic=None,
+            lidar_pitch_offset=getattr(opt, 'lidar_pitch_offset', 0.0))
+        raw_distances = getattr(opt, 'waypoint_distances', '')
+        distances = ([float(v) for v in raw_distances.split(',') if v.strip()]
+                     if raw_distances else [opt.goal_distance])
+        if not distances or any(not math.isfinite(d) or d < 0. for d in distances):
+            raise ValueError('waypoint distances must be finite and non-negative')
+        goal = point_at_distance(probe_world.path, distances[-1])
+        dynamic = make_goal_dynamic(opt, goal)
+    else:
+        dynamic = make_dynamic(opt)
     world = World(opt.scene, world_file, dynamic=dynamic,
                   lidar_pitch_offset=getattr(opt, 'lidar_pitch_offset', 0.0))
     opt.out_scene = str(world_file)
@@ -1500,7 +1564,9 @@ if __name__ == '__main__':
                     choices=('low_chain', 'obstacle', 'outer', 'inner', 'parallel',
                              'chain_obstacle', 'chain_outer', 'open', 'open_trap'))
     ap.add_argument('--dynamic-scenario', default='none',
-                    choices=('none', 'crossing', 'headon', 'stop', 'trap'))
+                    choices=('none', 'crossing', 'headon', 'stop', 'trap', 'goal'))
+    ap.add_argument('--goal-block-s', type=float, default=10.0,
+                    help='for --dynamic-scenario goal: seconds the obstacle stays on the goal')
     ap.add_argument('--trap-x', type=float, default=-0.78,
                     help='static obstacle center x for --dynamic-scenario trap')
     ap.add_argument('--dynamic-speed', type=float, default=0.6)
@@ -1585,6 +1651,8 @@ if __name__ == '__main__':
     ap.add_argument('--gimbal-max-rate', type=float, default=3.)
     ap.add_argument('--gimbal-gain', type=float, default=8.)
     ap.add_argument('--goal-distance', type=float, default=2.4)
+    ap.add_argument('--goal-xy', default='',
+                    help='optional explicit goal "x,y" in map frame')
     ap.add_argument('--waypoint-distances', default='',
                     help='optional comma-separated path distances for sequential goals')
     ap.add_argument('--max-trial-s', type=float, default=16.)

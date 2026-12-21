@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <mutex>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -9,6 +11,8 @@
 #include <vector>
 
 #include "goal_approach_controller/approach_speed.hpp"
+#include "goal_approach_controller/goal_occupancy.hpp"
+#include "nav2_msgs/msg/costmap.hpp"
 #include "nav2_core/controller.hpp"
 #include "nav2_core/exceptions.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
@@ -20,7 +24,6 @@
 #include "pluginlib/class_loader.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "std_msgs/msg/bool.hpp"
-#include "tf2/utils.h"
 
 namespace goal_approach_controller
 {
@@ -69,6 +72,13 @@ public:
       node, name + ".proactive_escape_goal_tolerance", rclcpp::ParameterValue(0.05));
     nav2_util::declare_parameter_if_not_declared(
       node, name + ".proactive_escape_max_radius", rclcpp::ParameterValue(1.5));
+    nav2_util::declare_parameter_if_not_declared(
+      node, name + ".goal_occupied_cost", rclcpp::ParameterValue(250.0));
+    nav2_util::declare_parameter_if_not_declared(
+      node, name + ".global_costmap_topic",
+      rclcpp::ParameterValue("global_costmap/costmap_raw"));
+    nav2_util::declare_parameter_if_not_declared(
+      node, name + ".goal_blocked_topic", rclcpp::ParameterValue("/goal_blocked"));
     node->get_parameter(name + ".inner_plugin", inner_plugin);
     node->get_parameter(name + ".approach_distance", approach_distance_);
     node->get_parameter(name + ".approach_velocity", approach_velocity_);
@@ -80,6 +90,9 @@ public:
     node->get_parameter(name + ".proactive_escape_lookahead", escape_lookahead_);
     node->get_parameter(name + ".proactive_escape_goal_tolerance", escape_goal_tolerance_);
     node->get_parameter(name + ".proactive_escape_max_radius", escape_max_radius_);
+    node->get_parameter(name + ".goal_occupied_cost", goal_occupied_cost_);
+    node->get_parameter(name + ".global_costmap_topic", global_costmap_topic_);
+    node->get_parameter(name + ".goal_blocked_topic", goal_blocked_topic_);
     if (!std::isfinite(approach_distance_) || approach_distance_ < 0.0 ||
       !std::isfinite(approach_velocity_) || approach_velocity_ <= 0.0 ||
       !std::isfinite(approach_transition_distance_) || approach_transition_distance_ < 0.0 ||
@@ -92,6 +105,8 @@ public:
       !std::isfinite(escape_lookahead_) || escape_lookahead_ <= 0.0 ||
       !std::isfinite(escape_goal_tolerance_) || escape_goal_tolerance_ <= 0.0 ||
       !std::isfinite(escape_max_radius_) || escape_max_radius_ <= 0.0 ||
+      !std::isfinite(goal_occupied_cost_) || goal_occupied_cost_ < 0.0 ||
+      global_costmap_topic_.empty() || goal_blocked_topic_.empty() ||
       inner_plugin == "goal_approach_controller::GoalApproachController")
     {
       throw nav2_core::PlannerException("Invalid GoalApproachController configuration");
@@ -103,6 +118,23 @@ public:
     inner_->configure(parent, name, tf, costmap);
     escape_pub_ = node->create_publisher<std_msgs::msg::Bool>(
       "/inflation_escape_active", 10);
+    goal_blocked_pub_ = node->create_publisher<std_msgs::msg::Bool>(
+      goal_blocked_topic_, 10);
+    global_costmap_sub_ = node->create_subscription<nav2_msgs::msg::Costmap>(
+      global_costmap_topic_, rclcpp::QoS(10),
+      [this](nav2_msgs::msg::Costmap::ConstSharedPtr msg) {
+        if (!msg) {
+          return;
+        }
+        const auto & meta = msg->metadata;
+        if (!(meta.resolution > 0.0f) || meta.size_x == 0 || meta.size_y == 0 ||
+          msg->data.size() != static_cast<size_t>(meta.size_x) * meta.size_y)
+        {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(global_costmap_mutex_);
+        global_costmap_ = msg;
+      });
     RCLCPP_INFO(
       node->get_logger(),
       "GoalApproachController wrapping %s; approach %.2f m/s within %.2f m "
@@ -113,8 +145,17 @@ public:
 
   void cleanup() override
   {
+    publishGoalBlocked(false);
     publishEscapeState(false);
     escape_active_ = false;
+    waiting_for_goal_clear_.store(false);
+    goal_blocked_logged_ = false;
+    global_costmap_sub_.reset();
+    {
+      std::lock_guard<std::mutex> lock(global_costmap_mutex_);
+      global_costmap_.reset();
+    }
+    goal_blocked_pub_.reset();
     escape_pub_.reset();
     node_.reset();
     costmap_.reset();
@@ -129,8 +170,11 @@ public:
 
   void deactivate() override
   {
+    publishGoalBlocked(false);
     publishEscapeState(false);
     escape_active_ = false;
+    waiting_for_goal_clear_.store(false);
+    goal_blocked_logged_ = false;
     inner_->deactivate();
   }
 
@@ -143,6 +187,7 @@ public:
         goal_->header.frame_id = path.header.frame_id;
       }
     }
+    waiting_for_goal_clear_.store(isWaitingPath(path));
     inner_->setPlan(path);
   }
 
@@ -151,6 +196,46 @@ public:
     nav2_core::GoalChecker * goal_checker) override
   {
     auto node = node_.lock();
+    const bool waiting_path = waiting_for_goal_clear_.load();
+    const bool costmap_blocked = goal_ &&
+      (isGoalOccupiedByGlobalCostmap(*goal_) ||
+       isGoalOccupiedByLocalCostmap(*goal_));
+    if (waiting_path || costmap_blocked) {
+      if (!goal_blocked_logged_) {
+        if (node) {
+          if (goal_) {
+            RCLCPP_WARN(
+              node->get_logger(),
+              "Goal (%.2f, %.2f) is occupied; holding position until the goal is clear",
+              goal_->pose.position.x, goal_->pose.position.y);
+          } else {
+            RCLCPP_WARN(
+              node->get_logger(),
+              "Goal is occupied; holding position until the goal is clear");
+          }
+        }
+        goal_blocked_logged_ = true;
+      }
+      escape_active_ = false;
+      publishEscapeState(false);
+      publishGoalBlocked(true);
+      geometry_msgs::msg::TwistStamped wait_cmd;
+      wait_cmd.header = pose.header;
+      if (node) {
+        wait_cmd.header.stamp = node->get_clock()->now();
+      }
+      if (costmap_) {
+        wait_cmd.header.frame_id = costmap_->getBaseFrameID();
+      }
+      return wait_cmd;
+    }
+    if (goal_blocked_logged_) {
+      if (node) {
+        RCLCPP_INFO(node->get_logger(), "Goal is clear; resuming navigation");
+      }
+      goal_blocked_logged_ = false;
+    }
+    publishGoalBlocked(false);
     if (node && costmap_ && escape_trigger_cost_ > 0.0) {
       geometry_msgs::msg::TwistStamped escape_cmd;
       bool escaping = false;
@@ -236,6 +321,103 @@ public:
   }
 
 private:
+  bool isGoalOccupiedByLocalCostmap(const geometry_msgs::msg::PoseStamped & goal) const
+  {
+    if (!costmap_ || !tf_) {
+      return false;
+    }
+    auto * local = costmap_->getCostmap();
+    if (!local) {
+      return false;
+    }
+    geometry_msgs::msg::PoseStamped goal_in_local = goal;
+    const std::string target_frame = costmap_->getGlobalFrameID();
+    if (!goal_in_local.header.frame_id.empty() && !target_frame.empty() &&
+      goal_in_local.header.frame_id != target_frame)
+    {
+      geometry_msgs::msg::PoseStamped transformed;
+      try {
+        if (!nav2_util::transformPoseInTargetFrame(
+            goal_in_local, transformed, *tf_, target_frame))
+        {
+          return false;
+        }
+      } catch (const std::exception &) {
+        return false;
+      }
+      goal_in_local = transformed;
+    }
+    const double x = goal_in_local.pose.position.x;
+    const double y = goal_in_local.pose.position.y;
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+      return false;
+    }
+    std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> lock(*local->getMutex());
+    unsigned int mx = 0;
+    unsigned int my = 0;
+    if (!local->worldToMap(x, y, mx, my)) {
+      return false;
+    }
+    return isBlockedCellCost(
+      static_cast<unsigned int>(local->getCost(mx, my)), goal_occupied_cost_);
+  }
+
+  bool isGoalOccupiedByGlobalCostmap(const geometry_msgs::msg::PoseStamped & goal) const
+  {
+    std::shared_ptr<const nav2_msgs::msg::Costmap> map;
+    {
+      std::lock_guard<std::mutex> lock(global_costmap_mutex_);
+      map = global_costmap_;
+    }
+    if (!map) {
+      return false;
+    }
+    // The global costmap and Nav2 goals share the map frame. If a caller
+    // supplies another frame, skip the early costmap check and rely on the
+    // marked waiting path from ExactGoalPlanner instead.
+    const auto & frame = map->header.frame_id;
+    if (!goal.header.frame_id.empty() && !frame.empty() &&
+      goal.header.frame_id != frame)
+    {
+      return false;
+    }
+    const double x = goal.pose.position.x;
+    const double y = goal.pose.position.y;
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+      return false;
+    }
+    const auto & meta = map->metadata;
+    const double res = static_cast<double>(meta.resolution);
+    if (!(res > 0.0) || meta.size_x == 0 || meta.size_y == 0) {
+      return false;
+    }
+    const double mx = std::floor((x - meta.origin.position.x) / res);
+    const double my = std::floor((y - meta.origin.position.y) / res);
+    if (mx < 0.0 || my < 0.0 ||
+      mx >= static_cast<double>(meta.size_x) ||
+      my >= static_cast<double>(meta.size_y))
+    {
+      return false;
+    }
+    const size_t idx = static_cast<size_t>(my) * meta.size_x +
+      static_cast<size_t>(mx);
+    if (idx >= map->data.size()) {
+      return false;
+    }
+    return isBlockedCellCost(
+      static_cast<unsigned int>(map->data[idx]), goal_occupied_cost_);
+  }
+
+  void publishGoalBlocked(bool blocked)
+  {
+    if (!goal_blocked_pub_) {
+      return;
+    }
+    std_msgs::msg::Bool flag;
+    flag.data = blocked;
+    goal_blocked_pub_->publish(flag);
+  }
+
   void publishEscapeState(bool active)
   {
     if (escape_pub_) {
@@ -331,10 +513,11 @@ private:
           continue;
         }
         const int nidx = nx + ny * sx;
-        if (!is_free(static_cast<unsigned int>(nx), static_cast<unsigned int>(ny)) &&
-          static_cast<double>(costmap.getCost(
+        // Allow traversing already-inflated cells (253) while escaping; only
+        // lethal obstacle cells (254) and unknown cells (255) are hard blocks.
+        if (static_cast<double>(costmap.getCost(
             static_cast<unsigned int>(nx), static_cast<unsigned int>(ny))) >=
-          static_cast<double>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE))
+          static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE))
         {
           continue;
         }
@@ -342,10 +525,10 @@ private:
           // Prevent corner cutting across blocked orthogonal cells.
           if (static_cast<double>(costmap.getCost(
               static_cast<unsigned int>(nx), static_cast<unsigned int>(cy))) >=
-            static_cast<double>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) ||
+            static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE) ||
             static_cast<double>(costmap.getCost(
               static_cast<unsigned int>(cx), static_cast<unsigned int>(ny))) >=
-            static_cast<double>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE))
+            static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE))
           {
             continue;
           }
@@ -450,14 +633,17 @@ private:
       unsigned int my = 0;
       if (!costmap.worldToMap(px + dx * s, py + dy * s, mx, my) ||
         static_cast<double>(costmap.getCost(mx, my)) >=
-        static_cast<double>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE))
+        static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE))
       {
         return false;
       }
     }
     const double brake = std::sqrt(std::max(0.0, 2.0 * 1.5 * (remaining - 0.03)));
     const double speed = std::min(escape_speed_, std::max(0.06, brake));
-    const double yaw = tf2::getYaw(pose.pose.orientation);
+    const auto & q = pose.pose.orientation;
+    const double yaw = std::atan2(
+      2.0 * (q.w * q.z + q.x * q.y),
+      1.0 - 2.0 * (q.y * q.y + q.z * q.z));
     const double c = std::cos(yaw);
     const double s = std::sin(yaw);
     twist.linear.x = (c * dx + s * dy) * speed;
@@ -484,6 +670,15 @@ private:
   double escape_goal_tolerance_{0.05};
   double escape_max_radius_{1.5};
   bool escape_active_{false};
+  double goal_occupied_cost_{250.0};
+  std::string global_costmap_topic_;
+  std::string goal_blocked_topic_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr goal_blocked_pub_;
+  rclcpp::Subscription<nav2_msgs::msg::Costmap>::SharedPtr global_costmap_sub_;
+  mutable std::mutex global_costmap_mutex_;
+  std::shared_ptr<const nav2_msgs::msg::Costmap> global_costmap_;
+  std::atomic<bool> waiting_for_goal_clear_{false};
+  bool goal_blocked_logged_{false};
 };
 
 }  // namespace goal_approach_controller

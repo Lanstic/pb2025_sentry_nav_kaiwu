@@ -5,6 +5,7 @@ find_package(ament_cmake REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(nav2_core REQUIRED)
+find_package(nav2_msgs REQUIRED)
 find_package(nav2_theta_star_planner REQUIRED)
 find_package(nav2_costmap_2d REQUIRED)
 find_package(nav2_util REQUIRED)
@@ -15,11 +16,11 @@ find_package(std_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 
-add_library(${PROJECT_NAME} SHARED src/goal_approach_controller.cpp src/exact_goal_planner.cpp)
+add_library(${PROJECT_NAME} SHARED src/goal_approach_controller.cpp src/exact_goal_planner.cpp src/goal_blocked_progress_checker.cpp)
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
 target_include_directories(${PROJECT_NAME} PRIVATE include)
 ament_target_dependencies(${PROJECT_NAME}
-  geometry_msgs nav_msgs nav2_core nav2_costmap_2d nav2_util nav2_theta_star_planner pluginlib
+  geometry_msgs nav_msgs nav2_core nav2_msgs nav2_costmap_2d nav2_util nav2_theta_star_planner pluginlib
   rclcpp rclcpp_lifecycle std_msgs tf2 tf2_ros)
 
 pluginlib_export_plugin_description_file(nav2_core goal_approach_controller_plugin.xml)

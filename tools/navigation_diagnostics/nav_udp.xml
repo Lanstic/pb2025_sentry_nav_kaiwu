@@ -3,7 +3,7 @@
   <transport_descriptors>
     <transport_descriptor>
       <transport_id>nav_udp</transport_id>
-      <type>UDPv4</type><receiveBufferSize>4194304</receiveBufferSize>
+      <type>UDPv4</type><receiveBufferSize>4194304</receiveBufferSize><sendBufferSize>4194304</sendBufferSize>
     </transport_descriptor>
   </transport_descriptors>
   <participant profile_name="nav_default" is_default_profile="true">
