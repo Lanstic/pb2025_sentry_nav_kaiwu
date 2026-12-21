@@ -22,7 +22,7 @@
           <!-- If the controller stalls (for example inside a costmap
                inflation zone), escape toward free space first, then replan
                to the goal instead of repeatedly clearing the costmap. -->
-          <BackUp backup_dist="1.0"
+          <BackUp backup_dist="0.5"
                   backup_speed="1.0"/>
         </RecoveryNode>
       </PipelineSequence>
@@ -35,7 +35,7 @@
             <ClearEntireCostmap name="ClearGlobalCostmap-Subtree"
                                 service_name="global_costmap/clear_entirely_global_costmap"/>
           </Sequence>
-          <BackUp backup_dist="1.0"
+          <BackUp backup_dist="0.5"
                   backup_speed="1.0"/>
         </RoundRobin>
       </ReactiveFallback>
