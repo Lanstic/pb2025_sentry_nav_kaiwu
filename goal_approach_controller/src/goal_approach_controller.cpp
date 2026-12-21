@@ -448,9 +448,19 @@ private:
     const int start_x = static_cast<int>(start_x_u);
     const int start_y = static_cast<int>(start_y_u);
     const int start = start_x + start_y * sx;
-    if (static_cast<double>(costmap.getCost(start_x_u, start_y_u)) <= escape_free_threshold_) {
+    const unsigned int start_cost = costmap.getCost(start_x_u, start_y_u);
+    if (static_cast<double>(start_cost) <= escape_free_threshold_) {
       return false;
     }
+    // Never move into a deeper cost band than the current cell: exit the
+    // existing inflation zone toward free space, but refuse directions that
+    // push into a higher-cost obstacle region.
+    const double allowed_cost = std::max(
+      escape_free_threshold_, static_cast<double>(start_cost));
+    auto hard_blocked = [allowed_cost](double cost) {
+        return cost >= static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE) ||
+               cost > allowed_cost;
+      };
     const int total = sx * sy;
     const double inf = std::numeric_limits<double>::infinity();
     std::vector<double> best(static_cast<size_t>(total), inf);
@@ -513,22 +523,17 @@ private:
           continue;
         }
         const int nidx = nx + ny * sx;
-        // Allow traversing already-inflated cells (253) while escaping; only
-        // lethal obstacle cells (254) and unknown cells (255) are hard blocks.
-        if (static_cast<double>(costmap.getCost(
-            static_cast<unsigned int>(nx), static_cast<unsigned int>(ny))) >=
-          static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE))
+        if (hard_blocked(static_cast<double>(costmap.getCost(
+            static_cast<unsigned int>(nx), static_cast<unsigned int>(ny)))))
         {
           continue;
         }
         if (k >= 4) {
           // Prevent corner cutting across blocked orthogonal cells.
-          if (static_cast<double>(costmap.getCost(
-              static_cast<unsigned int>(nx), static_cast<unsigned int>(cy))) >=
-            static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE) ||
-            static_cast<double>(costmap.getCost(
-              static_cast<unsigned int>(cx), static_cast<unsigned int>(ny))) >=
-            static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE))
+          if (hard_blocked(static_cast<double>(costmap.getCost(
+              static_cast<unsigned int>(nx), static_cast<unsigned int>(cy)))) ||
+            hard_blocked(static_cast<double>(costmap.getCost(
+              static_cast<unsigned int>(cx), static_cast<unsigned int>(ny)))))
           {
             continue;
           }
@@ -626,14 +631,25 @@ private:
     }
     dx /= distance;
     dy /= distance;
+    unsigned int start_mx = 0;
+    unsigned int start_my = 0;
+    if (!costmap.worldToMap(px, py, start_mx, start_my)) {
+      return false;
+    }
+    const double allowed_cost = std::max(
+      escape_free_threshold_,
+      static_cast<double>(costmap.getCost(start_mx, start_my)));
     const double scan = std::min(0.30, distance);
     const double step = std::max(costmap.getResolution() * 0.5, 0.01);
     for (double s = step; s <= scan + 1e-9; s += step) {
       unsigned int mx = 0;
       unsigned int my = 0;
-      if (!costmap.worldToMap(px + dx * s, py + dy * s, mx, my) ||
-        static_cast<double>(costmap.getCost(mx, my)) >=
-        static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE))
+      if (!costmap.worldToMap(px + dx * s, py + dy * s, mx, my)) {
+        return false;
+      }
+      const double cost = static_cast<double>(costmap.getCost(mx, my));
+      if (cost >= static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE) ||
+        cost > allowed_cost)
       {
         return false;
       }
