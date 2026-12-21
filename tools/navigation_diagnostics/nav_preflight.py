@@ -83,7 +83,10 @@ def config(share, mode='slam'):
             and follow.get('proactive_escape_speed') == .8
             and follow.get('goal_occupied_cost') == 250.0
             and follow.get('global_costmap_topic') == 'global_costmap/costmap_raw'
-            and follow.get('goal_blocked_topic') == '/goal_blocked',
+            and follow.get('goal_blocked_topic') == '/goal_blocked'
+            and follow.get('approach_distance') == .7
+            and follow.get('approach_velocity') == .45
+            and follow.get('approach_transition_distance') == .35,
             'MPPI 或到点配置不匹配')
     planner = merged['planner_server']['ros__parameters']['GridBased']
     grid = merged['global_costmap']['global_costmap']['ros__parameters']

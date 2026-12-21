@@ -264,6 +264,13 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
     params.setdefault('controller_server', {}).setdefault('ros__parameters', {})
     if project_z_min is not None:
         params['pointcloud_to_laserscan']['ros__parameters']['min_height'] = project_z_min
+    follow_params = params['controller_server']['ros__parameters']['FollowPath']
+    for env_name, key in (
+            ('WALL_APPROACH_DISTANCE', 'approach_distance'),
+            ('WALL_APPROACH_VELOCITY', 'approach_velocity'),
+            ('WALL_APPROACH_TRANSITION', 'approach_transition_distance')):
+        if env_name in os.environ:
+            follow_params[key] = float(os.environ[env_name])
     if os.environ.get('WALL_SMOOTHER', '') == 'minimum_snap':
         ss = params.setdefault('smoother_server', {}).setdefault('ros__parameters', {})
         ss['smoother_plugins'] = ['minimum_snap_smoother']
@@ -972,6 +979,8 @@ def launch_nodes(opt, params_file, out):
             ('lookahead', 'speed_lookahead'),
             ('lateral_warn_range', 'speed_lateral_warn_range'),
             ('lateral_stop_clear', 'speed_lateral_stop_clear'),
+            ('policy_floor_fraction', 'speed_policy_floor_fraction'),
+            ('policy_target_tau', 'speed_policy_target_tau'),
         )
         for param, attr in tunables:
             limiter_args += ['-p', f'{param}:={float(getattr(opt, attr)):.6f}']
@@ -1619,6 +1628,10 @@ if __name__ == '__main__':
                     help='lateral obstacle warning half-width in metres; 0 disables')
     ap.add_argument('--speed-lateral-stop-clear', type=float, default=0.35,
                     help='lateral clearance at which warning cap reaches zero')
+    ap.add_argument('--speed-policy-floor-fraction', type=float, default=0.0,
+                    help='minimum fraction of safe cap enforced for continuous RL targets')
+    ap.add_argument('--speed-policy-target-tau', type=float, default=0.0,
+                    help='low-pass time constant for continuous RL target changes')
     ap.add_argument('--speed-policy', default='',
                     help='optional JSON discrete speed policy table')
     ap.add_argument('--speed-continuous-target', action=argparse.BooleanOptionalAction,

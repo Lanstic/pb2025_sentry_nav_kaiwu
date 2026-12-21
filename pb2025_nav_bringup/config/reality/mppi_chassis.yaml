@@ -18,9 +18,9 @@ controller_server:
     FollowPath:
       plugin: "goal_approach_controller::GoalApproachController"
       inner_plugin: "nav2_mppi_controller::MPPIController"
-      approach_distance: 1.0
-      approach_velocity: 0.2
-      approach_transition_distance: 0.65
+      approach_distance: 0.7
+      approach_velocity: 0.45
+      approach_transition_distance: 0.35
       motion_model: Omni
       model_dt: 0.05
       time_steps: 30

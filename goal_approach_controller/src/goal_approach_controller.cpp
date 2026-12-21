@@ -79,6 +79,10 @@ public:
       rclcpp::ParameterValue("global_costmap/costmap_raw"));
     nav2_util::declare_parameter_if_not_declared(
       node, name + ".goal_blocked_topic", rclcpp::ParameterValue("/goal_blocked"));
+    nav2_util::declare_parameter_if_not_declared(
+      node, name + ".goal_blocked_enter_samples", rclcpp::ParameterValue(4));
+    nav2_util::declare_parameter_if_not_declared(
+      node, name + ".goal_blocked_exit_samples", rclcpp::ParameterValue(8));
     node->get_parameter(name + ".inner_plugin", inner_plugin);
     node->get_parameter(name + ".approach_distance", approach_distance_);
     node->get_parameter(name + ".approach_velocity", approach_velocity_);
@@ -93,6 +97,8 @@ public:
     node->get_parameter(name + ".goal_occupied_cost", goal_occupied_cost_);
     node->get_parameter(name + ".global_costmap_topic", global_costmap_topic_);
     node->get_parameter(name + ".goal_blocked_topic", goal_blocked_topic_);
+    node->get_parameter(name + ".goal_blocked_enter_samples", goal_blocked_enter_samples_);
+    node->get_parameter(name + ".goal_blocked_exit_samples", goal_blocked_exit_samples_);
     if (!std::isfinite(approach_distance_) || approach_distance_ < 0.0 ||
       !std::isfinite(approach_velocity_) || approach_velocity_ <= 0.0 ||
       !std::isfinite(approach_transition_distance_) || approach_transition_distance_ < 0.0 ||
@@ -107,6 +113,7 @@ public:
       !std::isfinite(escape_max_radius_) || escape_max_radius_ <= 0.0 ||
       !std::isfinite(goal_occupied_cost_) || goal_occupied_cost_ < 0.0 ||
       global_costmap_topic_.empty() || goal_blocked_topic_.empty() ||
+      goal_blocked_enter_samples_ <= 0 || goal_blocked_exit_samples_ <= 0 ||
       inner_plugin == "goal_approach_controller::GoalApproachController")
     {
       throw nav2_core::PlannerException("Invalid GoalApproachController configuration");
@@ -150,6 +157,9 @@ public:
     escape_active_ = false;
     waiting_for_goal_clear_.store(false);
     goal_blocked_logged_ = false;
+    costmap_blocked_latched_ = false;
+    blocked_streak_ = 0;
+    clear_streak_ = 0;
     global_costmap_sub_.reset();
     {
       std::lock_guard<std::mutex> lock(global_costmap_mutex_);
@@ -175,6 +185,9 @@ public:
     escape_active_ = false;
     waiting_for_goal_clear_.store(false);
     goal_blocked_logged_ = false;
+    costmap_blocked_latched_ = false;
+    blocked_streak_ = 0;
+    clear_streak_ = 0;
     inner_->deactivate();
   }
 
@@ -197,10 +210,35 @@ public:
   {
     auto node = node_.lock();
     const bool waiting_path = waiting_for_goal_clear_.load();
-    const bool costmap_blocked = goal_ &&
+    const bool raw_costmap_blocked = goal_ &&
       (isGoalOccupiedByGlobalCostmap(*goal_) ||
        isGoalOccupiedByLocalCostmap(*goal_));
-    if (waiting_path || costmap_blocked) {
+    // Hysteresis: require several consecutive samples to enter/leave the
+    // goal-blocked state. Local costmaps near the goal can flicker at 10 Hz,
+    // which otherwise makes the controller alternate zero and moving commands.
+    if (!costmap_blocked_latched_) {
+      if (raw_costmap_blocked) {
+        blocked_streak_ = std::min(blocked_streak_ + 1, goal_blocked_enter_samples_);
+        if (blocked_streak_ >= goal_blocked_enter_samples_) {
+          costmap_blocked_latched_ = true;
+          clear_streak_ = 0;
+        }
+      } else {
+        blocked_streak_ = 0;
+      }
+    } else {
+      if (!raw_costmap_blocked) {
+        clear_streak_ = std::min(clear_streak_ + 1, goal_blocked_exit_samples_);
+        if (clear_streak_ >= goal_blocked_exit_samples_) {
+          costmap_blocked_latched_ = false;
+          blocked_streak_ = 0;
+        }
+      } else {
+        clear_streak_ = 0;
+      }
+    }
+    const bool blocked_now = waiting_path || costmap_blocked_latched_;
+    if (blocked_now) {
       if (!goal_blocked_logged_) {
         if (node) {
           if (goal_) {
@@ -695,6 +733,11 @@ private:
   std::shared_ptr<const nav2_msgs::msg::Costmap> global_costmap_;
   std::atomic<bool> waiting_for_goal_clear_{false};
   bool goal_blocked_logged_{false};
+  int goal_blocked_enter_samples_{4};
+  int goal_blocked_exit_samples_{8};
+  int blocked_streak_{0};
+  int clear_streak_{0};
+  bool costmap_blocked_latched_{false};
 };
 
 }  // namespace goal_approach_controller

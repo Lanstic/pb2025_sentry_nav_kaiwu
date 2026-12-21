@@ -225,9 +225,9 @@ verify_children
 # -> fake_vel_transform -> relay. Hard obstacle/recovery caps stay inside node.
 speed_limit_args=(
     -p "levels:=[$speed_levels]"
-    -p open_clearance:=0.600000
-    -p narrow_clearance:=0.420000
-    -p narrow_min_speed:=0.300000
+    -p open_clearance:=0.500000
+    -p narrow_clearance:=0.320000
+    -p narrow_min_speed:=0.500000
     -p obstacle_stop:=0.450000
     -p obstacle_margin:=0.300000
     -p obstacle_decel:=6.000000
@@ -251,6 +251,8 @@ if [[ $speed_policy == rl ]]; then
         -p "policy_file:=$tools/speed_policy_1p2.json"
         -p continuous_target:=true
         -p policy_temperature:=0.050000
+        -p policy_floor_fraction:=0.750000
+        -p policy_target_tau:=0.350000
         -p jerk_limit:=8.000000
     )
 fi

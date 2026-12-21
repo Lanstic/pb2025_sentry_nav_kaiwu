@@ -186,6 +186,10 @@ class SpeedLimiterCore:
     lateral_warn_range: float = 0.0
     lateral_stop_clear: float = 0.35
     continuous: bool = False
+    policy_floor_fraction: float = 0.0
+    policy_target_tau: float = 0.0
+    _filtered_policy: float = field(init=False, default=0.0)
+    _policy_filter_init: bool = field(init=False, default=False)
     target_level: float = field(init=False, default=0.0)
     output_limit: float = field(init=False, default=0.0)
     _output_accel: float = field(init=False, default=0.0)
@@ -248,6 +252,8 @@ class SpeedLimiterCore:
             self.target_level = 0.0
             self._pending_level = 0.0
             self._pending_since = None
+            self._filtered_policy = 0.0
+            self._policy_filter_init = False
             return {
                 'selected_level': 0.0,
                 'target_speed': 0.0,
@@ -287,8 +293,20 @@ class SpeedLimiterCore:
                 desired = float(policy_target) if policy_target is not None else 0.0
                 if not math.isfinite(desired):
                     desired = 0.0
-                target = max(0.0, min(desired, float(cap), float(self.levels[-1])))
-                reason = min(caps, key=caps.get) if cap < desired else 'policy'
+                if self.policy_target_tau > 0.0 and dt > 0.0:
+                    if not self._policy_filter_init:
+                        self._filtered_policy = desired
+                        self._policy_filter_init = True
+                    else:
+                        alpha = 1.0 - math.exp(-dt / self.policy_target_tau)
+                        self._filtered_policy += alpha * (desired - self._filtered_policy)
+                    desired = self._filtered_policy
+                safe_cap = max(0.0, min(float(cap), float(self.levels[-1])))
+                floor = 0.0
+                if self.policy_floor_fraction > 0.0:
+                    floor = min(safe_cap, max(0.0, float(self.policy_floor_fraction)) * safe_cap)
+                target = min(max(desired, floor), safe_cap)
+                reason = min(caps, key=caps.get) if safe_cap < desired else 'policy'
             self.target_level = target
             delta = target - self.output_limit
             if self.jerk_limit > 0.0 and dt > 0.0:
@@ -626,6 +644,8 @@ def start_ros_node():
             self.declare_parameter('jerk_limit', 0.0)
             self.declare_parameter('lateral_warn_range', 0.0)
             self.declare_parameter('lateral_stop_clear', 0.35)
+            self.declare_parameter('policy_floor_fraction', 0.0)
+            self.declare_parameter('policy_target_tau', 0.0)
             self.declare_parameter('log_period', 0.5)
 
             p = self.get_parameter
@@ -646,7 +666,9 @@ def start_ros_node():
                 jerk_limit=p('jerk_limit').value,
                 lateral_warn_range=p('lateral_warn_range').value,
                 lateral_stop_clear=p('lateral_stop_clear').value,
-                continuous=bool(p('continuous_target').value))
+                continuous=bool(p('continuous_target').value),
+                policy_floor_fraction=float(p('policy_floor_fraction').value),
+                policy_target_tau=float(p('policy_target_tau').value))
             self.levels = levels
             self.corridor_half_width = float(p('corridor_half_width').value)
             self.obstacle_corridor_half_width = float(
