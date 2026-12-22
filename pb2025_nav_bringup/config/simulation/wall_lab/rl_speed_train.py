@@ -251,6 +251,26 @@ class SpeedEnv:
         return self.features(), float(reward), done, info
 
 
+def recovery_distance_by_level(levels, base_distance, reference_speed, min_scale):
+    """Couple each trained speed level to an inverse-speed escape distance.
+
+    At or below the reference speed the base distance is kept; above it the
+    distance shrinks inversely with speed so higher-speed policies do not
+    overshoot during recovery. The result is stored in the policy artifact and
+    published by context_speed_limiter for BackUpFreeSpace to apply.
+    """
+    base = max(0.0, float(base_distance))
+    ref = max(0.05, float(reference_speed))
+    floor = max(0.05, min(1.0, float(min_scale)))
+    out = {}
+    for level in levels:
+        speed = float(level)
+        scale = min(1.0, ref / max(speed, ref))
+        scale = max(floor, scale)
+        out[f'{speed:.3f}'] = round(base * scale, 6)
+    return out
+
+
 def make_scenarios():
     return [
         dict(name='open', scene='open', map='open_map.yaml', goal=3.5, dynamic='none'),
@@ -409,6 +429,12 @@ def main():
     parser.add_argument('--obstacle-corridor-half', type=float,
                         default=DEFAULT_OBSTACLE_CORRIDOR_HALF,
                         help='path corridor half-width for obstacle features (m)')
+    parser.add_argument('--recovery-distance-base', type=float, default=0.5,
+                        help='base recovery/backup distance at reference speed (m)')
+    parser.add_argument('--recovery-reference-speed', type=float, default=1.5,
+                        help='speed at or below which the base recovery distance is kept')
+    parser.add_argument('--recovery-min-scale', type=float, default=0.25,
+                        help='minimum recovery-distance scale at very high speed')
     args = parser.parse_args()
     if args.levels.strip():
         levels = tuple(sorted({float(x) for x in args.levels.split(',')}))
@@ -451,12 +477,23 @@ def main():
                 'q_values': run['q_values'],
             } for run in runs
         },
+        'recovery': {
+            'base_distance': float(args.recovery_distance_base),
+            'reference_speed': float(args.recovery_reference_speed),
+            'min_scale': float(args.recovery_min_scale),
+            'by_level': recovery_distance_by_level(
+                levels, args.recovery_distance_base,
+                args.recovery_reference_speed, args.recovery_min_scale),
+        },
         'training': {
             'episodes': args.episodes, 'seeds': seeds,
             'alpha': args.alpha, 'gamma': args.gamma,
             'epsilon': args.epsilon,
             'max_speed': levels[-1],
             'obstacle_corridor_half': args.obstacle_corridor_half,
+            'recovery_distance_base': float(args.recovery_distance_base),
+            'recovery_reference_speed': float(args.recovery_reference_speed),
+            'recovery_min_scale': float(args.recovery_min_scale),
             'rule_open_clearance': 0.6, 'rule_narrow_clearance': 0.42,
             'rule_narrow_min_speed': 0.30,
         },

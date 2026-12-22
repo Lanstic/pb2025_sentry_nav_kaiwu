@@ -69,8 +69,8 @@ def config(share, mode='slam'):
     follow = controller['FollowPath']
     require(follow['inner_plugin'] == 'nav2_mppi_controller::MPPIController'
             and follow['plugin'] == 'goal_approach_controller::GoalApproachController'
-            and follow['vx_max'] == follow['vy_max'] == 1.5
-            and follow['vx_min'] == follow['vy_min'] == -1.5
+            and follow['vx_max'] == follow['vy_max'] == 1.8
+            and follow['vx_min'] == follow['vy_min'] == -1.8
             and follow['time_steps'] == 30 and follow['batch_size'] == 600
             and controller['general_goal_checker']['xy_goal_tolerance'] == .15
             and controller['progress_checker']['plugin'] ==
@@ -150,8 +150,8 @@ def validate_pipeline(merged, mode='slam'):
             and transform['output_cmd_vel_topic'] == '/cmd_vel_raw'
             and transform['init_spin_speed'] == 0. and not transform['always_spin']
             and transform.get('base_frame_mode') == 'gimbal'
-            and smoother['max_velocity'][:2] == [1.5, 1.5]
-            and smoother['min_velocity'][:2] == [-1.5, -1.5],
+            and smoother['max_velocity'][:2] == [1.8, 1.8]
+            and smoother['min_velocity'][:2] == [-1.8, -1.8],
             '速度话题、平滑器或默认自转配置不匹配')
     slam = merged['slam_toolbox']['ros__parameters']
     scan = merged['pointcloud_to_laserscan']['ros__parameters']
@@ -192,21 +192,24 @@ def main(args=None):
                 '缺少 T100 全周/采样解锁工具 ' + str(driver / 'tools/mid360_fov.py'))
         require((tools / 't100_driver.sh').is_file(), '缺失 T100 启动脚本 t100_driver.sh')
         require(shutil.which('bash') is not None, '缺失 bash')
-    policy_path = tools/'speed_policy_1p5.json'
-    require(policy_path.is_file(), '缺失速度策略文件 speed_policy_1p5.json')
+    policy_path = tools/'speed_policy_1p8.json'
+    require(policy_path.is_file(), '缺失速度策略文件 speed_policy_1p8.json')
     policy = json.loads(policy_path.read_text())
     policy_levels = policy.get('levels')
     q_values = policy.get('q_values')
     require(isinstance(policy.get('policy'), dict) and policy['policy']
             and isinstance(policy_levels, list) and len(policy_levels) >= 2
-            and all(isinstance(v, (int, float)) and 0 <= v <= 1.5 + 1e-9
+            and all(isinstance(v, (int, float)) and 0 <= v <= 1.8 + 1e-9
                     for v in policy_levels)
-            and policy_levels[-1] == 1.5 and isinstance(policy.get('bins'), dict)
+            and policy_levels[-1] == 1.8 and isinstance(policy.get('bins'), dict)
             and isinstance(q_values, dict) and q_values
             and set(q_values) == set(policy['policy'])
             and all(isinstance(row, list) and len(row) == len(policy_levels)
                     and all(isinstance(v, (int, float)) for v in row)
-                    for row in q_values.values()),
+                    for row in q_values.values())
+            and isinstance(policy.get('recovery'), dict)
+            and isinstance(policy['recovery'].get('by_level'), dict)
+            and policy['recovery']['by_level'],
             '速度策略文件无效')
     packages = ('pb2025_nav_bringup', 'fake_vel_transform', 'goal_approach_controller',
                 'loam_interface', 'sensor_scan_generation')

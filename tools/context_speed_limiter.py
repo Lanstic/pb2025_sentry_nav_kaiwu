@@ -597,7 +597,7 @@ def start_ros_node():
         DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
     from rclpy.time import Time
     from sensor_msgs.msg import PointCloud2
-    from std_msgs.msg import Bool
+    from std_msgs.msg import Bool, Float32
     from tf2_ros import Buffer, TransformListener
     try:
         from nav2_msgs.action._navigate_to_pose import NavigateToPose_FeedbackMessage
@@ -646,6 +646,10 @@ def start_ros_node():
             self.declare_parameter('lateral_stop_clear', 0.35)
             self.declare_parameter('policy_floor_fraction', 0.0)
             self.declare_parameter('policy_target_tau', 0.0)
+            self.declare_parameter('recovery_distance_base', 0.5)
+            self.declare_parameter('recovery_reference_speed', 1.5)
+            self.declare_parameter('recovery_min_scale', 0.25)
+            self.declare_parameter('recovery_distance_topic', '/recommended_recovery_distance')
             self.declare_parameter('log_period', 0.5)
 
             p = self.get_parameter
@@ -682,6 +686,13 @@ def start_ros_node():
             self.cmd_timeout = float(p('cmd_timeout').value)
             self.recovery_hold_s = float(p('recovery_hold_s').value)
             self.log_period = float(p('log_period').value)
+            recovery_base = max(0.0, float(p('recovery_distance_base').value))
+            recovery_ref = max(0.05, float(p('recovery_reference_speed').value))
+            recovery_floor = max(0.05, min(1.0, float(p('recovery_min_scale').value)))
+            max_level = max(levels) if levels else 0.0
+            recovery_scale = max(recovery_floor, min(1.0, recovery_ref / max(max_level, recovery_ref)))
+            self.recommended_recovery_distance = recovery_base * recovery_scale
+            self.last_recovery_pub = 0.0
 
             self.cmd = None
             self.cmd_t = None
@@ -744,6 +755,8 @@ def start_ros_node():
                 Bool, p('controller_escape_topic').value,
                 self.on_controller_escape, 10)
             self.pub = self.create_publisher(Twist, p('output_topic').value, 10)
+            self.recovery_pub = self.create_publisher(
+                Float32, p('recovery_distance_topic').value, 10)
             self.tf_buffer = Buffer()
             self.tf_listener = TransformListener(self.tf_buffer, self)
             self.create_timer(0.05, self.on_timer)
@@ -946,6 +959,11 @@ def start_ros_node():
 
         def on_timer(self):
             now = time.monotonic()
+            if now - self.last_recovery_pub >= 0.1:
+                msg = Float32()
+                msg.data = float(self.recommended_recovery_distance)
+                self.recovery_pub.publish(msg)
+                self.last_recovery_pub = now
             self._map_ready()
             cmd_fresh = (self.cmd is not None and
                          now - self.cmd_t <= self.cmd_timeout)

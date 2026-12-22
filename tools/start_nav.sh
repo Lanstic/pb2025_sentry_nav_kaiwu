@@ -28,10 +28,10 @@ esac
 
 # Optional deployment overrides (no file edits needed):
 #   SENTRY_NAV_SPEED_POLICY=rl|rule (default rl)
-#   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20,1.50
+#   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80
 #   SENTRY_NAV_DUAL_LIDAR=1|0 (default 0: MID360S only; 1: MID360S + T100)
 speed_policy=${SENTRY_NAV_SPEED_POLICY:-rl}
-speed_levels=${SENTRY_NAV_SPEED_LEVELS:-0.0,0.15,0.30,0.50,0.80,1.20,1.50}
+speed_levels=${SENTRY_NAV_SPEED_LEVELS:-0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80}
 dual_lidar=${SENTRY_NAV_DUAL_LIDAR:-0}
 t100_driver=${SENTRY_T100_DRIVER_DIR:-$HOME/t100_lidar_driver}
 export SENTRY_T100_DRIVER_DIR="$t100_driver"
@@ -48,13 +48,13 @@ if [[ $action != stop && $action != status ]]; then
 import sys
 try:
     vals = sorted({float(x) for x in sys.argv[1].split(",")})
-    if not vals or vals[0] < 0 or vals[-1] <= 0 or vals[-1] > 1.5 + 1e-9:
+    if not vals or vals[0] < 0 or vals[-1] <= 0 or vals[-1] > 1.8 + 1e-9:
         raise ValueError
     print(",".join(f"{v:.3f}" for v in vals))
 except Exception:
     raise SystemExit(1)
 ' "$speed_levels")"; then
-        echo 'SENTRY_NAV_SPEED_LEVELS 无效（需 0~1.5 的逗号分隔数值）。' >&2
+        echo 'SENTRY_NAV_SPEED_LEVELS 无效（需 0~1.8 的逗号分隔数值）。' >&2
         exit 2
     fi
 fi
@@ -245,10 +245,13 @@ speed_limit_args=(
     -p near_timeout:=0.500000
     -p lateral_warn_range:=0.000000
     -p lateral_stop_clear:=0.350000
+    -p recovery_distance_base:=0.500000
+    -p recovery_reference_speed:=1.500000
+    -p recovery_min_scale:=0.250000
 )
 if [[ $speed_policy == rl ]]; then
     speed_limit_args+=(
-        -p "policy_file:=$tools/speed_policy_1p5.json"
+        -p "policy_file:=$tools/speed_policy_1p8.json"
         -p continuous_target:=true
         -p policy_temperature:=0.050000
         -p policy_floor_fraction:=0.750000
@@ -351,7 +354,7 @@ if [[ $dual_lidar == 1 ]]; then
 fi
 spawn observer python3 "$tools/navigation_diagnostics/chassis_observer.py"
 spawn relay python3 "$tools/nav_relay.py" --ros-args -p mode:=none \
-    -p world_hold:=false -p max_linear_speed:=1.5 -p linear_command_scale:=0.70 \
+    -p world_hold:=false -p max_linear_speed:=1.8 -p linear_command_scale:=0.70 \
     -p spin_rate:=3.0 -p max_total_wz:=3.0
 sleep 2
 verify_children

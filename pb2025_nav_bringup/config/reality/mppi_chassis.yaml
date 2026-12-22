@@ -26,10 +26,10 @@ controller_server:
       time_steps: 30
       batch_size: 600
       iteration_count: 1
-      vx_max: 1.5
-      vx_min: -1.5
-      vy_max: 1.5
-      vy_min: -1.5
+      vx_max: 1.8
+      vx_min: -1.8
+      vy_max: 1.8
+      vy_min: -1.8
       wz_max: 0.0
       vx_std: 0.4
       vy_std: 0.4
@@ -76,8 +76,8 @@ fake_vel_transform:
 
 velocity_smoother:
   ros__parameters:
-    max_velocity: [1.5, 1.5, 0.0]
-    min_velocity: [-1.5, -1.5, 0.0]
+    max_velocity: [1.8, 1.8, 0.0]
+    min_velocity: [-1.8, -1.8, 0.0]
     max_accel: [4.5, 4.5, 5.0]
     max_decel: [-4.5, -4.5, -5.0]
 
