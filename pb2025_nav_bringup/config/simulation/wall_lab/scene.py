@@ -52,7 +52,16 @@ class World:
         # Additional physical lidar pitch (degrees) relative to the archived
         # scan pattern; negative tilts the field of view downward.
         self.lidar_pitch_offset = float(lidar_pitch_offset)
-        if name in ('open', 'open_trap'):
+        if name == 'narrow':
+            # Straight 1.10 m wide corridor along -X: the 0.8 m robot keeps
+            # ~0.15 m clearance per side when centered.
+            self.boxes = [(-6., -4., -5.9, 8.), (6., -4., 6.1, 8.),
+                          (-6., -4., 6., -3.9), (-6., 8., 6., 8.1),
+                          (-3.0, 0.55, 1.0, 0.70),
+                          (-3.0, -0.70, 1.0, -0.55)]
+            self.low_boxes = []
+            self.path = line((0, 0), (-2.8, 0))
+        elif name in ('open', 'open_trap'):
             self.boxes = [(-6., -4., -5.9, 8.), (6., -4., 6.1, 8.),
                           (-6., -4., 6., -3.9), (-6., 8., 6., 8.1)]
             self.low_boxes = []

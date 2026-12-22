@@ -106,7 +106,7 @@ def config(share, mode='slam'):
         cm = merged[name][name]['ros__parameters']
         require(cm['robot_base_frame'] == 'gimbal_yaw_fake'
                 and 'intensity_voxel_layer' in cm['plugins']
-                and cm['inflation_layer']['inflation_radius'] == .4
+                and cm['inflation_layer']['inflation_radius'] == .35
                 and cm['inflation_layer']['cost_scaling_factor'] == 3.0,
                 '代价地图配置不匹配')
     require(merged['bt_navigator']['ros__parameters']['robot_base_frame'] == 'gimbal_yaw_fake'

@@ -215,6 +215,11 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
         scan_topic='obstacle_scan', base_frame='base_footprint',
         odom_frame='odom', map_frame='map', mode='mapping',
         minimum_travel_distance=min_travel, minimum_travel_heading=min_heading)
+    env_inflation = os.environ.get('WALL_INFLATION_RADIUS', '')
+    if env_inflation:
+        radius = float(env_inflation)
+        for name in ('global_costmap', 'local_costmap'):
+            params[name][name]['ros__parameters']['inflation_layer']['inflation_radius'] = radius
     if nav_profile in ('b9', 'release'):
         # b9/release profile: smoother in the final velocity chain, 600x30
         # MPPI budget and the nav base frame gimbal_yaw_fake. The release
@@ -245,7 +250,11 @@ def build_params(out, min_height, project_z_min=None, min_travel=0.1, min_headin
                                              inflation_radius=0.70)
             else:
                 cm['inflation_layer'].update(cost_scaling_factor=3.0,
-                                             inflation_radius=0.4)
+                                             inflation_radius=0.35)
+        if env_inflation:
+            radius = float(env_inflation)
+            for name in ('global_costmap', 'local_costmap'):
+                params[name][name]['ros__parameters']['inflation_layer']['inflation_radius'] = radius
         params['fake_vel_transform']['ros__parameters'].update(
             input_cmd_vel_topic='cmd_vel_nav2_result',
             output_cmd_vel_topic='/cmd_vel_raw',
@@ -1571,7 +1580,8 @@ if __name__ == '__main__':
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--scene', default='low_chain',
                     choices=('low_chain', 'obstacle', 'outer', 'inner', 'parallel',
-                             'chain_obstacle', 'chain_outer', 'open', 'open_trap'))
+                             'chain_obstacle', 'chain_outer', 'open', 'open_trap',
+                             'narrow'))
     ap.add_argument('--dynamic-scenario', default='none',
                     choices=('none', 'crossing', 'headon', 'stop', 'trap', 'goal'))
     ap.add_argument('--goal-block-s', type=float, default=10.0,
