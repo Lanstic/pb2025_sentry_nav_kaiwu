@@ -56,6 +56,7 @@ BT::NodeStatus RefereeGuard::tick()
   const double threshold = timeout ? timeout.value() : 3.0;
   if (context_->refereeStale(threshold)) {
     context_->setDecisionState("WAIT_REFEREE");
+    context_->setSpinModeRequest(context_->spin_normal_mode);
     return BT::NodeStatus::RUNNING;
   }
   return BT::NodeStatus::FAILURE;
@@ -193,10 +194,17 @@ BT::NodeStatus GetCurrentWaypoint::tick()
     return BT::NodeStatus::FAILURE;
   }
   const auto & waypoint = context_->waypoints[static_cast<std::size_t>(idx)];
-  setOutput("current_wait_sec", waypoint.wait_sec);
+  double wait_sec = waypoint.wait_sec;
+  const std::string region = context_->regions.regionAt(waypoint.x, waypoint.y);
+  if (!context_->spin_region.empty() && region == context_->spin_region &&
+    context_->spin_region_wait_sec >= 0.0)
+  {
+    wait_sec = context_->spin_region_wait_sec;
+  }
+  setOutput("current_wait_sec", wait_sec);
   RCLCPP_INFO(
-    decisionLogger(), "当前目标航点[%d]: (%.2f, %.2f), 等待 %.1f s",
-    idx, waypoint.x, waypoint.y, waypoint.wait_sec);
+    decisionLogger(), "当前目标航点[%d]: (%.2f, %.2f), 区域=%s, 等待 %.1f s",
+    idx, waypoint.x, waypoint.y, region.empty() ? "OUTSIDE" : region.c_str(), wait_sec);
   return BT::NodeStatus::SUCCESS;
 }
 
@@ -260,6 +268,9 @@ BT::NodeStatus NavigateGoalNode::onStart()
   waiting_retry_ = false;
   blocked_logged_ = false;
   arrived_ = false;
+  waiting_spin_down_ = false;
+  spin_low_active_ = false;
+  spin_wait_logged_ = false;
   const auto now = std::chrono::steady_clock::now();
   started_at_ = now;
   last_tick_ = now;
@@ -276,6 +287,27 @@ BT::NodeStatus NavigateGoalNode::onStart()
   if (state && !state.value().empty()) {
     context_->setDecisionState(state.value());
   }
+
+  double current_rate = 0.0;
+  const bool rate_fresh = context_->spinFeedback(current_rate);
+  const bool high_requested =
+    context_->spinModeRequest() == context_->spin_high_mode;
+  const bool still_fast = rate_fresh &&
+    std::abs(current_rate) > context_->spin_down_threshold_rad_s;
+  if (high_requested || still_fast) {
+    context_->setSpinModeRequest(context_->spin_normal_mode);
+    waiting_spin_down_ = true;
+    spin_down_started_ = now;
+    spin_low_active_ = false;
+    spin_low_since_ = now;
+    RCLCPP_INFO(
+      decisionLogger(),
+      "[%s] 收到新航点，先请求小陀螺减速到 mode=%u (当前 %.2f rad/s)",
+      name().c_str(), static_cast<unsigned>(context_->spin_normal_mode),
+      rate_fresh ? current_rate : 0.0);
+    return BT::NodeStatus::RUNNING;
+  }
+
   RCLCPP_INFO(
     decisionLogger(), "[%s] 发送导航目标: (%.2f, %.2f) frame=%s",
     name().c_str(), goal_.pose.position.x, goal_.pose.position.y,
@@ -357,6 +389,44 @@ bool NavigateGoalNode::handleFailure(const std::string & reason)
 
 BT::NodeStatus NavigateGoalNode::onRunning()
 {
+  if (waiting_spin_down_) {
+    const auto now = std::chrono::steady_clock::now();
+    double rate = 0.0;
+    const bool fresh = context_->spinFeedback(rate);
+    const double threshold = context_->spin_down_threshold_rad_s;
+    if (fresh && std::abs(rate) <= threshold) {
+      if (!spin_low_active_) {
+        spin_low_active_ = true;
+        spin_low_since_ = now;
+      }
+      const double held = std::chrono::duration<double>(
+        now - spin_low_since_).count();
+      if (held >= context_->spin_down_hold_s) {
+        waiting_spin_down_ = false;
+        spin_low_active_ = false;
+        RCLCPP_INFO(
+          decisionLogger(),
+          "[%s] 小陀螺已减速到 %.2f rad/s (<= %.2f)，发送导航目标: (%.2f, %.2f)",
+          name().c_str(), rate, threshold,
+          goal_.pose.position.x, goal_.pose.position.y);
+        sendCurrentGoal();
+        return BT::NodeStatus::RUNNING;
+      }
+    } else {
+      spin_low_active_ = false;
+    }
+    if (!spin_wait_logged_ &&
+      std::chrono::duration<double>(now - spin_down_started_).count() > 2.0)
+    {
+      RCLCPP_WARN(
+        decisionLogger(),
+        "[%s] 等待小陀螺减速中... 当前%s %.2f rad/s (阈值 %.2f)",
+        name().c_str(), fresh ? "转速" : "反馈未就绪", rate, threshold);
+      spin_wait_logged_ = true;
+    }
+    return BT::NodeStatus::RUNNING;
+  }
+
   if (arrived_) {
     return holdSatisfied() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::RUNNING;
   }
@@ -436,6 +506,17 @@ BT::NodeStatus NavigateGoalNode::onRunning()
       RCLCPP_INFO(
         decisionLogger(), "[%s] 到达导航目标: (%.2f, %.2f)",
         name().c_str(), goal_.pose.position.x, goal_.pose.position.y);
+      if (!context_->spin_region.empty() &&
+        context_->regions.regionAt(
+          goal_.pose.position.x, goal_.pose.position.y) == context_->spin_region)
+      {
+        context_->setSpinModeRequest(context_->spin_high_mode);
+        RCLCPP_INFO(
+          decisionLogger(),
+          "[%s] 到达 '%s'，请求小陀螺高速模式 (mode=%u)",
+          name().c_str(), context_->spin_region.c_str(),
+          static_cast<unsigned>(context_->spin_high_mode));
+      }
       return holdSatisfied() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::RUNNING;
     }
     std::ostringstream reason;
@@ -464,6 +545,8 @@ void NavigateGoalNode::onHalted()
   RCLCPP_INFO(
     decisionLogger(), "[%s] 行为树分支切换，取消当前导航目标: (%.2f, %.2f)",
     name().c_str(), goal_.pose.position.x, goal_.pose.position.y);
+  waiting_spin_down_ = false;
+  spin_low_active_ = false;
   cancelActiveGoal();
   blocked_logged_ = false;
 }

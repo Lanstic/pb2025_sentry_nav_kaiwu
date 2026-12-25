@@ -359,8 +359,10 @@ spawn relay python3 "$tools/nav_relay.py" --ros-args -p mode:=none \
 sleep 2
 verify_children
 # Firmware small-spin: tracking==2 gives CHASSIS_AUTO_SPIN (3 rad/s closed loop)
-# and gimbal world-angle hold. Spawn last so stop_owned signals it first; it
-# publishes mode 0 for a short release window on exit.
+# and gimbal world-angle hold; tracking==4 raises the target to 8 rad/s via
+# /spin_mode_request from the decision node (1 s timeout fallback to mode 2).
+# Spawn last so stop_owned signals it first; it publishes mode 0 for a short
+# release window on exit.
 spawn spin python3 "$tools/nav_spin_request.py" \
     --mode 2 --rate-hz 10.0 --release-sec 0.6
 sleep 1.5
@@ -374,5 +376,5 @@ else
     echo '导航已激活。'
 fi
 echo "速度限制器已启用：policy=$speed_policy，档位=[$speed_levels] m/s；近场探测已启用；双雷达=${dual_lidar}。"
-echo '小陀螺自转（tracking==2，约 3 rad/s）与底盘观测已启用；云台保持当前朝向。'
+echo '小陀螺自转（默认 tracking==2，约 3 rad/s；决策节点到达增益区可请求 tracking==4 加速至 8 rad/s）与底盘观测已启用；云台保持当前朝向。'
 echo '运动前须另行确认地图覆盖和现场安全；bash ~/start_nav.sh stop 停止，发送 /cmd_mode_request=0 可关闭自转。'

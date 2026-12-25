@@ -36,9 +36,10 @@ from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import TransformStamped, Twist
 from nav2_msgs.action import NavigateToPose
-from std_msgs.msg import Bool, String
+from example_interfaces.msg import UInt8 as ModeUInt8
+from std_msgs.msg import Bool, Float64MultiArray, String
 from tf2_ros import TransformBroadcaster
 
 try:
@@ -201,6 +202,13 @@ class MockNavSim(Node):
         self._x, self._y = float(start_xy[0]), float(start_xy[1])
         self._yaw = 0.0
         self._speed = float(speed)
+        self._spin_rate = 3.0
+        self._spin_target = 3.0
+        self._spin_mode = 2
+        self._spin_mode_events = []
+        self._spin_accel = 4.0
+        self._spin_decel = 6.0
+        self._last_spin_update = time.monotonic()
         self._generation = 0
         self._goals = []
         self._goal_events = []
@@ -240,6 +248,12 @@ class MockNavSim(Node):
             callback_group=self._io_group)
 
         self._blocked_pub = self.create_publisher(Bool, '/goal_blocked', 10)
+        self._spin_mode_sub = self.create_subscription(
+            ModeUInt8, '/cmd_mode_request', self._on_cmd_mode_request, 10,
+            callback_group=self._io_group)
+        self._chassis_obs_pub = self.create_publisher(
+            Float64MultiArray, '/chassis_observation', 10)
+        self._motion_pub = self.create_publisher(Twist, '/serial/robot_motion', 10)
         self._referee_pub = None
         if RefereeState is not None and self._auto_referee:
             self._referee_pub = self.create_publisher(RefereeState, '/referee_state', 10)
@@ -253,6 +267,8 @@ class MockNavSim(Node):
             0.05, self._publish_referee, callback_group=self._io_group)
         self._blocked_timer = self.create_timer(
             0.10, self._publish_goal_blocked, callback_group=self._io_group)
+        self._spin_timer = self.create_timer(
+            0.05, self._update_spin, callback_group=self._io_group)
 
     def _create_groups(self):
         from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -293,6 +309,10 @@ class MockNavSim(Node):
                 decision_state=self._decision_state,
                 current_region=self._decision_region,
                 decision_blocked=self._decision_blocked,
+                spin_rate=self._spin_rate,
+                spin_target=self._spin_target,
+                spin_mode=self._spin_mode,
+                spin_mode_events=[dict(item) for item in self._spin_mode_events],
                 state_history=[dict(item) for item in self._state_history],
             )
 
@@ -314,6 +334,44 @@ class MockNavSim(Node):
     def _on_goal_blocked_topic(self, msg):
         with self._lock:
             self._paused_by_topic = bool(msg.data)
+
+    def _on_cmd_mode_request(self, msg):
+        with self._lock:
+            mode = int(msg.data)
+            if mode == 4:
+                target = 8.0
+            elif mode == 2:
+                target = 3.0
+            else:
+                target = 0.0
+            if mode != self._spin_mode or target != self._spin_target:
+                self._spin_mode = mode
+                self._spin_target = target
+                self._spin_mode_events.append(
+                    dict(t=time.monotonic(), mode=mode, target=target))
+                self.get_logger().info(
+                    f'模拟固件收到 tracking={mode}，目标小陀螺 {target:.1f} rad/s')
+
+    def _update_spin(self):
+        now = time.monotonic()
+        with self._lock:
+            dt = min(0.1, max(0.0, now - self._last_spin_update))
+            self._last_spin_update = now
+            rate = self._spin_rate
+            target = self._spin_target
+            if rate < target:
+                rate = min(target, rate + self._spin_accel * dt)
+            elif rate > target:
+                rate = max(target, rate - self._spin_decel * dt)
+            self._spin_rate = rate
+            mode = self._spin_mode
+        obs = Float64MultiArray()
+        obs.data = [0.0] * 12
+        obs.data[1] = float(rate)
+        self._chassis_obs_pub.publish(obs)
+        motion = Twist()
+        motion.angular.z = float(rate)
+        self._motion_pub.publish(motion)
 
     def _on_state(self, msg):
         changed = False
@@ -398,7 +456,9 @@ class MockNavSim(Node):
             generation = self._generation
             record = dict(
                 id=generation, x=float(gx), y=float(gy),
-                t=time.monotonic(), status='active', t_end=None)
+                t=time.monotonic(), status='active', t_end=None,
+                spin_rate_at_start=self._spin_rate,
+                spin_mode_at_start=self._spin_mode)
             self._goals.append(record)
             self._goal_events.append(('start', generation, time.monotonic()))
             return generation, record

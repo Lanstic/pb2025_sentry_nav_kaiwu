@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -11,12 +12,15 @@
 #include <behaviortree_cpp/bt_factory.h>
 #include <behaviortree_cpp/loggers/groot2_publisher.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <geometry_msgs/msg/twist.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <sentry_decision_msgs/msg/referee_state.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/u_int8.hpp>
 #include <tf2/exceptions.h>
 #include <tf2/time.h>
 #include <tf2_ros/buffer.h>
@@ -63,6 +67,20 @@ public:
     require_referee_ = declare_parameter<bool>("require_referee", true);
     groot_port_ = declare_parameter<int>("groot_port", 5555);
     tick_hz_ = declare_parameter<double>("tick_hz", 20.0);
+    spin_mode_topic_ = declare_parameter<std::string>("spin_mode_topic", "/spin_mode_request");
+    spin_feedback_topic_ = declare_parameter<std::string>(
+      "spin_feedback_topic", "/chassis_observation");
+    spin_motion_topic_ = declare_parameter<std::string>(
+      "spin_motion_topic", "/serial/robot_motion");
+    spin_feedback_index_ = declare_parameter<int>("spin_feedback_index", 1);
+    spin_region_ = declare_parameter<std::string>("spin_region", "gain_region");
+    spin_normal_mode_ = declare_parameter<int>("spin_normal_mode", 2);
+    spin_high_mode_ = declare_parameter<int>("spin_high_mode", 4);
+    spin_down_threshold_rad_s_ = declare_parameter<double>(
+      "spin_down_threshold_rad_s", 3.4);
+    spin_down_hold_s_ = declare_parameter<double>("spin_down_hold_s", 0.25);
+    spin_feedback_timeout_s_ = declare_parameter<double>("spin_feedback_timeout_s", 0.6);
+    spin_region_wait_sec_ = declare_parameter<double>("spin_region_wait_sec", 5.0);
 
     region_file_ = expandUserPath(region_file_);
     waypoint_file_ = expandUserPath(waypoint_file_);
@@ -84,6 +102,14 @@ public:
     context_ = std::make_shared<DecisionContext>();
     context_->default_wait_s = default_wait_sec_;
     context_->require_referee = require_referee_;
+    context_->spin_region = spin_region_;
+    context_->spin_normal_mode = static_cast<uint8_t>(spin_normal_mode_);
+    context_->spin_high_mode = static_cast<uint8_t>(spin_high_mode_);
+    context_->spin_down_threshold_rad_s = spin_down_threshold_rad_s_;
+    context_->spin_down_hold_s = spin_down_hold_s_;
+    context_->spin_feedback_timeout_s = spin_feedback_timeout_s_;
+    context_->spin_region_wait_sec = spin_region_wait_sec_;
+    context_->setSpinModeRequest(context_->spin_normal_mode);
 
     std::string error;
     if (!context_->regions.load(region_file_, error)) {
@@ -114,8 +140,29 @@ public:
       [this](const std_msgs::msg::Bool::SharedPtr msg) {
         context_->setGoalBlocked(msg->data);
       });
+    spin_feedback_sub_ = create_subscription<std_msgs::msg::Float64MultiArray>(
+      spin_feedback_topic_, 10,
+      [this](const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+        if (spin_feedback_index_ < 0 ||
+          spin_feedback_index_ >= static_cast<int>(msg->data.size()))
+        {
+          return;
+        }
+        const double value = msg->data[static_cast<std::size_t>(spin_feedback_index_)];
+        if (std::isfinite(value)) {
+          context_->setSpinObservation(value);
+        }
+      });
+    spin_motion_sub_ = create_subscription<geometry_msgs::msg::Twist>(
+      spin_motion_topic_, 10,
+      [this](const geometry_msgs::msg::Twist::SharedPtr msg) {
+        if (std::isfinite(msg->angular.z)) {
+          context_->setSerialMotionWz(msg->angular.z);
+        }
+      });
 
     state_pub_ = create_publisher<std_msgs::msg::String>("/decision/state", 10);
+    spin_mode_pub_ = create_publisher<std_msgs::msg::UInt8>(spin_mode_topic_, 10);
     region_pub_ = create_publisher<std_msgs::msg::String>(
       "/decision/current_region", 10);
     blocked_pub_ = create_publisher<std_msgs::msg::Bool>(
@@ -200,6 +247,17 @@ private:
     blocked_msg.data = blocked;
     blocked_pub_->publish(blocked_msg);
 
+    const uint8_t spin_mode = context_->spinModeRequest();
+    std_msgs::msg::UInt8 spin_mode_msg;
+    spin_mode_msg.data = spin_mode;
+    spin_mode_pub_->publish(spin_mode_msg);
+
+    if (spin_mode != last_spin_mode_) {
+      RCLCPP_INFO(
+        get_logger(), "小陀螺请求模式 -> %u", static_cast<unsigned>(spin_mode));
+      last_spin_mode_ = spin_mode;
+    }
+
     if (state != last_state_ || region != last_region_ || blocked != last_blocked_) {
       RCLCPP_INFO(
         get_logger(), "决策状态: state=%s region=%s goal_blocked=%s",
@@ -221,6 +279,17 @@ private:
   bool require_referee_{true};
   int groot_port_{5555};
   double tick_hz_{20.0};
+  std::string spin_mode_topic_;
+  std::string spin_feedback_topic_;
+  std::string spin_motion_topic_;
+  int spin_feedback_index_{1};
+  std::string spin_region_;
+  int spin_normal_mode_{2};
+  int spin_high_mode_{4};
+  double spin_down_threshold_rad_s_{3.4};
+  double spin_down_hold_s_{0.25};
+  double spin_feedback_timeout_s_{0.6};
+  double spin_region_wait_sec_{5.0};
 
   std::shared_ptr<DecisionContext> context_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr nav_client_;
@@ -228,7 +297,10 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Subscription<RefereeState>::SharedPtr referee_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr goal_blocked_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr spin_feedback_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr spin_motion_sub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
+  rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr spin_mode_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr region_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr blocked_pub_;
   rclcpp::TimerBase::SharedPtr status_timer_;
@@ -239,6 +311,7 @@ private:
   std::string last_state_;
   std::string last_region_;
   bool last_blocked_{false};
+  uint8_t last_spin_mode_{2};
 };
 
 }  // namespace sentry_decision

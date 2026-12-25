@@ -152,6 +152,11 @@ private:
   bool waiting_retry_{false};
   bool blocked_logged_{false};
   bool arrived_{false};
+  bool waiting_spin_down_{false};
+  bool spin_low_active_{false};
+  bool spin_wait_logged_{false};
+  std::chrono::steady_clock::time_point spin_down_started_{};
+  std::chrono::steady_clock::time_point spin_low_since_{};
   int retry_count_{0};
   int max_retries_{2};
   double retry_wait_s_{1.0};

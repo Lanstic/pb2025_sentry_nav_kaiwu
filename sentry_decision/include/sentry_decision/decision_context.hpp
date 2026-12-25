@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -19,6 +20,15 @@ public:
   std::vector<Waypoint> waypoints;
   double default_wait_s{2.0};
   bool require_referee{true};
+
+  // Spin control (gain-region high-spin feature)
+  std::string spin_region{"gain_region"};
+  uint8_t spin_normal_mode{2};
+  uint8_t spin_high_mode{4};
+  double spin_down_threshold_rad_s{3.4};
+  double spin_down_hold_s{0.25};
+  double spin_feedback_timeout_s{0.6};
+  double spin_region_wait_sec{5.0};
 
   void setReferee(float hp, bool zone_status, bool is_defence, bool is_attack)
   {
@@ -91,6 +101,48 @@ public:
     return goal_blocked_.load();
   }
 
+  void setSpinModeRequest(uint8_t mode)
+  {
+    spin_mode_request_.store(mode);
+  }
+
+  uint8_t spinModeRequest() const
+  {
+    return spin_mode_request_.load();
+  }
+
+  void setSpinObservation(double rate)
+  {
+    std::lock_guard<std::mutex> lock(spin_feedback_mutex_);
+    spin_rate_ = rate;
+    spin_rate_stamp_ = std::chrono::steady_clock::now();
+    has_spin_rate_ = true;
+  }
+
+  void setSerialMotionWz(double rate)
+  {
+    std::lock_guard<std::mutex> lock(spin_feedback_mutex_);
+    motion_wz_ = rate;
+    motion_wz_stamp_ = std::chrono::steady_clock::now();
+    has_motion_wz_ = true;
+  }
+
+  bool spinFeedback(double & rate) const
+  {
+    std::lock_guard<std::mutex> lock(spin_feedback_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    const auto timeout = std::chrono::duration<double>(spin_feedback_timeout_s);
+    if (has_spin_rate_ && (now - spin_rate_stamp_) <= timeout) {
+      rate = spin_rate_;
+      return true;
+    }
+    if (has_motion_wz_ && (now - motion_wz_stamp_) <= timeout) {
+      rate = motion_wz_;
+      return true;
+    }
+    return false;
+  }
+
   void setDecisionState(const std::string & state)
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -113,6 +165,15 @@ private:
   std::chrono::steady_clock::time_point last_referee_{};
 
   std::atomic<bool> goal_blocked_{false};
+  std::atomic<uint8_t> spin_mode_request_{2};
+
+  mutable std::mutex spin_feedback_mutex_;
+  bool has_spin_rate_{false};
+  double spin_rate_{0.0};
+  std::chrono::steady_clock::time_point spin_rate_stamp_{};
+  bool has_motion_wz_{false};
+  double motion_wz_{0.0};
+  std::chrono::steady_clock::time_point motion_wz_stamp_{};
 
   mutable std::mutex state_mutex_;
   std::string decision_state_{"IDLE"};

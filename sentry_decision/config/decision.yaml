@@ -10,3 +10,14 @@ sentry_decision:
     require_referee: true
     groot_port: 5555
     tick_hz: 20.0
+    spin_mode_topic: "/spin_mode_request"
+    spin_feedback_topic: "/chassis_observation"
+    spin_motion_topic: "/serial/robot_motion"
+    spin_feedback_index: 1
+    spin_region: "gain_region"
+    spin_normal_mode: 2
+    spin_high_mode: 4
+    spin_down_threshold_rad_s: 3.4
+    spin_down_hold_s: 0.25
+    spin_feedback_timeout_s: 0.6
+    spin_region_wait_sec: 5.0

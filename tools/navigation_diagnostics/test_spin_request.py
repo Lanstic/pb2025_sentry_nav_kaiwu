@@ -13,6 +13,8 @@ def test_spin_request_script_has_cli():
         capture_output=True, text=True, timeout=5)
     assert result.returncode == 0
     assert '--rate-hz' in result.stdout
+    assert '--mode-topic' in result.stdout
+    assert '--override-timeout' in result.stdout
 
 
 def test_start_nav_wires_observer_and_small_spin():

@@ -123,6 +123,11 @@ def main():
         '--map-yaml',
         default='/home/whiper/maps/slam_20261219-151100/map.yaml')
     parser.add_argument('--bt-xml', default=str(PKG_ROOT / 'behavior_trees/sentry_decision.xml'))
+    parser.add_argument(
+        '--nav-spin-script',
+        default=os.environ.get(
+            'NAV_SPIN_REQUEST_SCRIPT',
+            str(PKG_ROOT.parent / 'tools/nav_spin_request.py')))
     parser.add_argument('--domain-id', default=os.environ.get('SENTRY_SIM_DOMAIN_ID', '196'))
     parser.add_argument('--groot-port', type=int, default=5555)
     parser.add_argument('--speed', type=float, default=4.0)
@@ -162,6 +167,7 @@ def build_decision_command(args, decision_bin):
 
 def decision_env(decision_bin):
     env = os.environ.copy()
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
     extra_libs = [
         Path('/tmp/btcpp4_install/lib'),
         Path('/tmp/sentry_ws/install/sentry_decision_msgs/lib'),
@@ -172,10 +178,34 @@ def decision_env(decision_bin):
     return env
 
 
+def stop_proc(proc):
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=2.0)
+
+
 def start_runtime(args, decision_bin, out_dir, auto_referee, auto_goal_blocked):
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = out_dir / 'decision.log'
     log_file = open(log_path, 'w', encoding='utf-8')
+    spin_log_path = out_dir / 'nav_spin_request.log'
+    spin_log_file = open(spin_log_path, 'w', encoding='utf-8')
+
+    spin_script = Path(args.nav_spin_script)
+    if not spin_script.is_file():
+        log_file.close()
+        spin_log_file.close()
+        raise ScenarioFailure(f'nav_spin_request script not found: {spin_script}')
 
     rclpy.init(args=[])
     sim = MockNavSim(
@@ -188,6 +218,16 @@ def start_runtime(args, decision_bin, out_dir, auto_referee, auto_goal_blocked):
     spin_thread.start()
     time.sleep(0.5)
 
+    spin_cmd = [
+        sys.executable, str(spin_script),
+        '--mode', '2', '--rate-hz', '10.0', '--release-sec', '0.6',
+        '--mode-topic', '/spin_mode_request', '--override-timeout', '1.0',
+    ]
+    print('[sim] launching:', ' '.join(spin_cmd), flush=True)
+    spin_child = subprocess.Popen(
+        spin_cmd, stdout=spin_log_file, stderr=subprocess.STDOUT,
+        env=decision_env(decision_bin), start_new_session=True)
+
     cmd = build_decision_command(args, decision_bin)
     print('[sim] launching:', ' '.join(cmd), flush=True)
     child = subprocess.Popen(
@@ -196,55 +236,65 @@ def start_runtime(args, decision_bin, out_dir, auto_referee, auto_goal_blocked):
 
     deadline = time.monotonic() + 15.0
     ports_ready = False
-    while time.monotonic() < deadline:
-        if child.poll() is not None:
-            log_file.flush()
-            tail = log_path.read_text(errors='replace')[-4000:]
+    try:
+        while time.monotonic() < deadline:
+            if spin_child.poll() is not None:
+                spin_log_file.flush()
+                tail = spin_log_path.read_text(errors='replace')[-2000:]
+                raise ScenarioFailure(
+                    f'nav_spin_request exited early (code {spin_child.returncode})\n{tail}')
+            if child.poll() is not None:
+                log_file.flush()
+                tail = log_path.read_text(errors='replace')[-4000:]
+                raise ScenarioFailure(
+                    f'sentry_decision exited early (code {child.returncode})\n{tail}')
+            if args.groot_port > 0 and port_open(args.groot_port) and port_open(args.groot_port + 1):
+                ports_ready = True
+                break
+            time.sleep(0.1)
+        if args.groot_port > 0 and not ports_ready:
             raise ScenarioFailure(
-                f'sentry_decision exited early (code {child.returncode})\n{tail}')
-        if args.groot_port > 0 and port_open(args.groot_port) and port_open(args.groot_port + 1):
-            ports_ready = True
-            break
-        time.sleep(0.1)
-    if args.groot_port > 0 and not ports_ready:
-        raise ScenarioFailure(
-            f'Groot2Publisher ports {args.groot_port}/{args.groot_port + 1} not listening')
+                f'Groot2Publisher ports {args.groot_port}/{args.groot_port + 1} not listening')
 
-    # Wait until the decision node publishes at least one state and TF region.
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        snap = sim.snapshot()
-        if snap['decision_state'] != 'UNKNOWN' and snap['current_region'] != 'UNKNOWN':
-            break
-        time.sleep(0.05)
-    else:
-        raise ScenarioFailure('decision topics / TF region did not become ready')
+        # Wait until the decision node publishes at least one state and TF region.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            snap = sim.snapshot()
+            if snap['decision_state'] != 'UNKNOWN' and snap['current_region'] != 'UNKNOWN':
+                break
+            time.sleep(0.05)
+        else:
+            raise ScenarioFailure('decision topics / TF region did not become ready')
+    except Exception:
+        stop_proc(child)
+        stop_proc(spin_child)
+        log_file.close()
+        spin_log_file.close()
+        executor.shutdown()
+        if spin_thread.is_alive():
+            spin_thread.join(timeout=2.0)
+        sim.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        raise
 
     return dict(sim=sim, executor=executor, spin_thread=spin_thread,
                 child=child, log_file=log_file, log_path=log_path,
-                ports_ready=ports_ready)
+                spin_child=spin_child, spin_log_file=spin_log_file,
+                spin_log_path=spin_log_path, ports_ready=ports_ready)
 
 
 def stop_runtime(runtime):
     if runtime is None:
         return
-    child = runtime.get('child')
-    if child is not None and child.poll() is None:
-        try:
-            os.killpg(os.getpgid(child.pid), signal.SIGINT)
-        except ProcessLookupError:
-            pass
-        try:
-            child.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(os.getpgid(child.pid), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait(timeout=2.0)
+    stop_proc(runtime.get('child'))
+    stop_proc(runtime.get('spin_child'))
     log_file = runtime.get('log_file')
     if log_file is not None:
         log_file.close()
+    spin_log_file = runtime.get('spin_log_file')
+    if spin_log_file is not None:
+        spin_log_file.close()
     executor = runtime.get('executor')
     sim = runtime.get('sim')
     if executor is not None:
@@ -280,6 +330,8 @@ def print_manual_help(args, out_dir):
     print('   # 低血量回家: hp: 120.0; 血量恢复到 350 以上自动离开', flush=True)
     print('   # 区域未占领: zone_status: false → 去 gain_region', flush=True)
     print('   # 防守: is_defence: true → 去 defend_region', flush=True)
+    print('   # 到达 gain_region 后小陀螺会自动请求 8 rad/s，离开前先降到 3 rad/s', flush=True)
+    print('   # 可观察: ros2 topic echo /spin_mode_request 与 /chassis_observation', flush=True)
     print('   # 手动阻塞导航:', flush=True)
     print('   ros2 topic pub --once /goal_blocked std_msgs/msg/Bool "{data: true}"', flush=True)
     print('   ros2 topic pub --once /goal_blocked std_msgs/msg/Bool "{data: false}"', flush=True)
@@ -450,16 +502,31 @@ def run_automated(args, decision_bin):
             goals_before_contest, lambda g: near(g, *gain), 5.0)
         wait_region('gain_region', 10.0)
         wait_goal_status(contest_goal['id'], 'succeeded', 8.0)
+        wait_for(lambda: sim.snapshot()['spin_mode'] == 4, 3.0,
+                 'tracking mode 4 request after gain arrival')
+        wait_for(lambda: sim.snapshot()['spin_rate'] >= 7.9, 4.0,
+                 'spin ramp to 8 rad/s')
+        high_rate = sim.snapshot()['spin_rate']
+        check('gain_arrival_spin_up',
+              high_rate >= 7.9 and sim.snapshot()['decision_state'] == 'CONTEST_GAIN',
+              f'spin={high_rate:.2f} rad/s, state={sim.snapshot()["decision_state"]}')
         goals_hold = sim.snapshot()['goals_count']
-        time.sleep(0.6)
+        time.sleep(0.5)
         check('contest_hold_in_gain_region',
               sim.snapshot()['goals_count'] == goals_hold and
               sim.snapshot()['decision_state'] == 'CONTEST_GAIN',
               f'goals={sim.snapshot()["goals_count"]}, state={sim.snapshot()["decision_state"]}')
 
-        # Capture zone -> patrol again.
+        # Capture zone -> patrol again; next goal must wait for spin-down to 3 rad/s.
+        goals_before_release = sim.snapshot()['goals_count']
         sim.set_referee(400.0, True, False, False)
         wait_state('PATROL')
+        release_goal = wait_new_goal(goals_before_release, timeout=6.0)
+        check('gain_departure_spin_down_before_next_goal',
+              release_goal['spin_rate_at_start'] <= 3.6 and
+              release_goal['spin_mode_at_start'] == 2,
+              f"goal#{release_goal['id']} spin={release_goal['spin_rate_at_start']:.2f} "
+              f"mode={release_goal['spin_mode_at_start']}")
 
         # Defence posture -> defend_region and hold.
         goals_before_defence = sim.snapshot()['goals_count']

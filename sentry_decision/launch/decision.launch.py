@@ -19,6 +19,8 @@ def generate_launch_description():
         DeclareLaunchArgument('default_wait_sec', default_value='2.0'),
         DeclareLaunchArgument('require_referee', default_value='true'),
         DeclareLaunchArgument('tick_hz', default_value='20.0'),
+        DeclareLaunchArgument('spin_region', default_value='gain_region'),
+        DeclareLaunchArgument('spin_region_wait_sec', default_value='5.0'),
         Node(
             package='sentry_decision',
             executable='sentry_decision_node',
@@ -32,6 +34,8 @@ def generate_launch_description():
                 'default_wait_sec': LaunchConfiguration('default_wait_sec'),
                 'require_referee': LaunchConfiguration('require_referee'),
                 'tick_hz': LaunchConfiguration('tick_hz'),
+                'spin_region': LaunchConfiguration('spin_region'),
+                'spin_region_wait_sec': LaunchConfiguration('spin_region_wait_sec'),
             }],
         ),
     ])
