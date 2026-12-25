@@ -155,6 +155,37 @@ public:
     return decision_state_;
   }
 
+  void setAutoaimEnable(bool enabled)
+  {
+    autoaim_enable_.store(enabled);
+  }
+
+  bool autoaimEnabled() const
+  {
+    return autoaim_enable_.load();
+  }
+
+  void setAutoaimEngaged(bool engaged)
+  {
+    std::lock_guard<std::mutex> lock(autoaim_mutex_);
+    autoaim_engaged_ = engaged;
+    autoaim_engaged_stamp_ = std::chrono::steady_clock::now();
+    has_autoaim_engaged_ = true;
+  }
+
+  bool autoaimEngagedFresh(double timeout_s) const
+  {
+    std::lock_guard<std::mutex> lock(autoaim_mutex_);
+    if (!has_autoaim_engaged_ || !autoaim_engaged_) {
+      return false;
+    }
+    const auto age = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - autoaim_engaged_stamp_);
+    return age.count() <= timeout_s;
+  }
+
+  double autoaim_engaged_timeout_s{0.6};
+
 private:
   mutable std::mutex referee_mutex_;
   bool has_referee_{false};
@@ -166,6 +197,12 @@ private:
 
   std::atomic<bool> goal_blocked_{false};
   std::atomic<uint8_t> spin_mode_request_{2};
+  std::atomic<bool> autoaim_enable_{false};
+
+  mutable std::mutex autoaim_mutex_;
+  bool autoaim_engaged_{false};
+  std::chrono::steady_clock::time_point autoaim_engaged_stamp_{};
+  bool has_autoaim_engaged_{false};
 
   mutable std::mutex spin_feedback_mutex_;
   bool has_spin_rate_{false};

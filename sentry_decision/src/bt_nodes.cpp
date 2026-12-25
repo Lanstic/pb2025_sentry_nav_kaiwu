@@ -57,6 +57,8 @@ BT::NodeStatus RefereeGuard::tick()
   if (context_->refereeStale(threshold)) {
     context_->setDecisionState("WAIT_REFEREE");
     context_->setSpinModeRequest(context_->spin_normal_mode);
+    context_->setAutoaimEnable(false);
+    context_->setAutoaimEngaged(false);
     return BT::NodeStatus::RUNNING;
   }
   return BT::NodeStatus::FAILURE;
@@ -119,6 +121,35 @@ BT::PortsList DefenceActive::providedPorts()
 BT::NodeStatus DefenceActive::tick()
 {
   return context_->defenceActive() ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+}
+
+// ---------------------------------------------------------------------------
+// EngageTarget
+// ---------------------------------------------------------------------------
+EngageTarget::EngageTarget(
+  const std::string & name, const BT::NodeConfig & config,
+  std::shared_ptr<DecisionContext> context)
+: BT::ConditionNode(name, config), context_(std::move(context))
+{
+}
+
+BT::PortsList EngageTarget::providedPorts()
+{
+  return {};
+}
+
+BT::NodeStatus EngageTarget::tick()
+{
+  if (!context_->autoaimEngagedFresh(context_->autoaim_engaged_timeout_s)) {
+    return BT::NodeStatus::FAILURE;
+  }
+  if (context_->decisionState() != "ENGAGE_TARGET") {
+    context_->setDecisionState("ENGAGE_TARGET");
+    RCLCPP_INFO(
+      decisionLogger(), "[%s] 自瞄发现目标，暂停导航并保持当前小陀螺模式 (mode=%u)",
+      name().c_str(), static_cast<unsigned>(context_->spinModeRequest()));
+  }
+  return BT::NodeStatus::RUNNING;
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +393,7 @@ void NavigateGoalNode::sendCurrentGoal()
   NavigateToPose::Goal goal;
   goal.pose = goal_;
   goal.pose.header.stamp = rclcpp::Clock().now();
+  context_->setAutoaimEnable(true);
   goal_response_future_ = client_->async_send_goal(goal);
   response_pending_ = true;
   result_pending_ = false;
@@ -666,6 +698,7 @@ void registerDecisionNodes(
   rclcpp_action::Client<nav2_msgs::action::NavigateToPose>::SharedPtr nav_client)
 {
   factory.registerNodeType<RefereeGuard>("RefereeGuard", context);
+  factory.registerNodeType<EngageTarget>("EngageTarget", context);
   factory.registerNodeType<HpBelow>("HpBelow", context);
   factory.registerNodeType<ZoneMissing>("ZoneMissing", context);
   factory.registerNodeType<DefenceActive>("DefenceActive", context);

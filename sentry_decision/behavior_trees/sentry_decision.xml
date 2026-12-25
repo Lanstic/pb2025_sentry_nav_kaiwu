@@ -16,6 +16,7 @@
                       max_retries="2"
                       retry_wait_s="1.0"/>
         </ReactiveSequence>
+        <EngageTarget name="EngageTarget"/>
         <ReactiveSequence name="ContestZoneBranch">
           <ZoneMissing/>
           <GoToRegion region="gain_region"
@@ -55,6 +56,8 @@
   <TreeNodesModel>
     <Condition ID="DefenceActive"
                editable="true"/>
+    <Action ID="EngageTarget"
+            editable="true"/>
     <Action ID="GetCurrentWaypoint"
             editable="true">
       <input_port name="wp_idx">当前航点索引</input_port>

@@ -71,6 +71,22 @@ private:
   std::shared_ptr<DecisionContext> context_;
 };
 
+/// Auto-aim target override: while autoaim reports a fresh engaged target,
+/// holds this branch RUNNING so ReactiveFallback halts/cancels navigation.
+/// Spin mode is deliberately left unchanged (small-spin keeps running).
+class EngageTarget : public BT::ConditionNode
+{
+public:
+  EngageTarget(
+    const std::string & name, const BT::NodeConfig & config,
+    std::shared_ptr<DecisionContext> context);
+  static BT::PortsList providedPorts();
+  BT::NodeStatus tick() override;
+
+private:
+  std::shared_ptr<DecisionContext> context_;
+};
+
 class WaitDuration : public BT::StatefulActionNode
 {
 public:

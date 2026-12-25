@@ -81,6 +81,10 @@ public:
     spin_down_hold_s_ = declare_parameter<double>("spin_down_hold_s", 0.25);
     spin_feedback_timeout_s_ = declare_parameter<double>("spin_feedback_timeout_s", 0.6);
     spin_region_wait_sec_ = declare_parameter<double>("spin_region_wait_sec", 5.0);
+    autoaim_engaged_topic_ = declare_parameter<std::string>(
+      "autoaim_engaged_topic", "/autoaim/engaged");
+    autoaim_engaged_timeout_s_ = declare_parameter<double>(
+      "autoaim_engaged_timeout_s", 0.6);
 
     region_file_ = expandUserPath(region_file_);
     waypoint_file_ = expandUserPath(waypoint_file_);
@@ -109,6 +113,7 @@ public:
     context_->spin_down_hold_s = spin_down_hold_s_;
     context_->spin_feedback_timeout_s = spin_feedback_timeout_s_;
     context_->spin_region_wait_sec = spin_region_wait_sec_;
+    context_->autoaim_engaged_timeout_s = autoaim_engaged_timeout_s_;
     context_->setSpinModeRequest(context_->spin_normal_mode);
 
     std::string error;
@@ -160,6 +165,16 @@ public:
           context_->setSerialMotionWz(msg->angular.z);
         }
       });
+    autoaim_engaged_sub_ = create_subscription<std_msgs::msg::Bool>(
+      autoaim_engaged_topic_, 10,
+      [this](const std_msgs::msg::Bool::SharedPtr msg) {
+        if (msg->data != last_autoaim_engaged_) {
+          RCLCPP_INFO(
+            get_logger(), "自瞄目标准入 -> %s", msg->data ? "true" : "false");
+          last_autoaim_engaged_ = msg->data;
+        }
+        context_->setAutoaimEngaged(msg->data);
+      });
 
     state_pub_ = create_publisher<std_msgs::msg::String>("/decision/state", 10);
     spin_mode_pub_ = create_publisher<std_msgs::msg::UInt8>(spin_mode_topic_, 10);
@@ -167,6 +182,8 @@ public:
       "/decision/current_region", 10);
     blocked_pub_ = create_publisher<std_msgs::msg::Bool>(
       "/decision/goal_blocked", 10);
+    autoaim_enable_pub_ = create_publisher<std_msgs::msg::Bool>(
+      "/decision/autoaim_enable", 10);
 
     status_timer_ = create_wall_timer(
       std::chrono::milliseconds(100),
@@ -247,6 +264,10 @@ private:
     blocked_msg.data = blocked;
     blocked_pub_->publish(blocked_msg);
 
+    std_msgs::msg::Bool autoaim_enable_msg;
+    autoaim_enable_msg.data = context_->autoaimEnabled();
+    autoaim_enable_pub_->publish(autoaim_enable_msg);
+
     const uint8_t spin_mode = context_->spinModeRequest();
     std_msgs::msg::UInt8 spin_mode_msg;
     spin_mode_msg.data = spin_mode;
@@ -290,6 +311,8 @@ private:
   double spin_down_hold_s_{0.25};
   double spin_feedback_timeout_s_{0.6};
   double spin_region_wait_sec_{5.0};
+  std::string autoaim_engaged_topic_;
+  double autoaim_engaged_timeout_s_{0.6};
 
   std::shared_ptr<DecisionContext> context_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr nav_client_;
@@ -299,10 +322,12 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr goal_blocked_sub_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr spin_feedback_sub_;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr spin_motion_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr autoaim_engaged_sub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr spin_mode_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr region_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr blocked_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr autoaim_enable_pub_;
   rclcpp::TimerBase::SharedPtr status_timer_;
 
   std::unique_ptr<BT::Tree> tree_;
@@ -311,6 +336,7 @@ private:
   std::string last_state_;
   std::string last_region_;
   bool last_blocked_{false};
+  bool last_autoaim_engaged_{false};
   uint8_t last_spin_mode_{2};
 };
 
