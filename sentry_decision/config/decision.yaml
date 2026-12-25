@@ -1,0 +1,12 @@
+sentry_decision:
+  ros__parameters:
+    region_file: "~/maps/slam_20261219-151100/region.yaml"
+    waypoint_file: "~/maps/slam_20261219-151100/sim_test.csv"
+    referee_topic: "/referee_state"
+    goal_blocked_topic: "/goal_blocked"
+    map_frame: "map"
+    robot_base_frame: "base_footprint"
+    default_wait_sec: 2.0
+    require_referee: true
+    groot_port: 5555
+    tick_hz: 20.0

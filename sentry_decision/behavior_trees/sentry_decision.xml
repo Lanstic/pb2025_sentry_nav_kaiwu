@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root BTCPP_format="4"
+      BTCPP_version="4.10"
+      main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <KeepRunningUntilFailure name="RunForever">
+      <ReactiveFallback name="DecisionPriority">
+        <RefereeGuard timeout_s="3.0"/>
+        <ReactiveSequence name="LowHpRetreatBranch">
+          <HpBelow threshold="210.0"/>
+          <GoToRegion region="home_site"
+                      decision_state="RETREAT_HOME"
+                      hold_until="hp_recovered"
+                      recover_hp="350.0"
+                      timeout_s="10.0"
+                      max_retries="2"
+                      retry_wait_s="1.0"/>
+        </ReactiveSequence>
+        <ReactiveSequence name="ContestZoneBranch">
+          <ZoneMissing/>
+          <GoToRegion region="gain_region"
+                      decision_state="CONTEST_GAIN"
+                      hold_until="zone_captured"
+                      timeout_s="10.0"
+                      max_retries="2"
+                      retry_wait_s="1.0"/>
+        </ReactiveSequence>
+        <ReactiveSequence name="DefendBranch">
+          <DefenceActive/>
+          <GoToRegion region="defend_region"
+                      decision_state="DEFEND_REGION"
+                      hold_until="defence_ended"
+                      timeout_s="10.0"
+                      max_retries="2"
+                      retry_wait_s="1.0"/>
+        </ReactiveSequence>
+        <KeepRunningUntilFailure name="PatrolLoop">
+          <Sequence name="PatrolWaypointStep">
+            <GetCurrentWaypoint wp_idx="{wp_idx}"
+                                current_wait_sec="{current_wait_sec}"/>
+            <GoToWaypoint waypoint_index="{wp_idx}"
+                          decision_state="PATROL"
+                          timeout_s="10.0"
+                          max_retries="2"
+                          retry_wait_s="1.0"/>
+            <WaitDuration duration_sec="{current_wait_sec}"/>
+            <NextWaypoint wp_idx="{wp_idx}"/>
+          </Sequence>
+        </KeepRunningUntilFailure>
+      </ReactiveFallback>
+    </KeepRunningUntilFailure>
+  </BehaviorTree>
+
+  <!-- Description of Node Models (used by Groot) -->
+  <TreeNodesModel>
+    <Condition ID="DefenceActive"
+               editable="true"/>
+    <Action ID="GetCurrentWaypoint"
+            editable="true">
+      <input_port name="wp_idx">当前航点索引</input_port>
+      <output_port name="current_wait_sec">当前航点等待时间</output_port>
+    </Action>
+    <Action ID="GoToRegion"
+            editable="true">
+      <input_port name="region">目标区域 id</input_port>
+      <input_port name="decision_state">进入动作时发布的决策状态</input_port>
+      <input_port name="hold_until"
+                  default="none">到达后保持条件</input_port>
+      <input_port name="recover_hp"
+                  default="350.0">hp_recovered 条件阈值</input_port>
+      <input_port name="timeout_s"
+                  default="60.0">单次导航超时 (s)</input_port>
+      <input_port name="max_retries"
+                  default="2">失败重试次数</input_port>
+      <input_port name="retry_wait_s"
+                  default="1.0">重试间隔 (s)</input_port>
+    </Action>
+    <Action ID="GoToWaypoint"
+            editable="true">
+      <input_port name="waypoint_index">waypoint CSV 索引</input_port>
+      <input_port name="decision_state">进入动作时发布的决策状态</input_port>
+      <input_port name="timeout_s"
+                  default="60.0">单次导航超时 (s)</input_port>
+      <input_port name="max_retries"
+                  default="2">失败重试次数</input_port>
+      <input_port name="retry_wait_s"
+                  default="1.0">重试间隔 (s)</input_port>
+    </Action>
+    <Condition ID="HpBelow"
+               editable="true">
+      <input_port name="threshold"
+                  default="210.0">低血量回防阈值</input_port>
+    </Condition>
+    <Action ID="NextWaypoint"
+            editable="true">
+      <inout_port name="wp_idx">当前航点索引</inout_port>
+    </Action>
+    <Condition ID="RefereeGuard"
+               editable="true">
+      <input_port name="timeout_s"
+                  default="3.0">裁判系统消息超时阈值 (s)</input_port>
+    </Condition>
+    <Action ID="WaitDuration"
+            editable="true">
+      <input_port name="duration_sec"
+                  default="0.0">等待时长 (s)</input_port>
+    </Action>
+    <Condition ID="ZoneMissing"
+               editable="true"/>
+  </TreeNodesModel>
+
+</root>
