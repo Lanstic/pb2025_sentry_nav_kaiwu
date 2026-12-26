@@ -199,10 +199,9 @@ def main(args=None):
             policy_path = tools / policy_path
         expected_max = None
     else:
-        policy_name = ('speed_policy_dual_1p6.json' if args.dual_lidar
-                       else 'speed_policy_1p8.json')
+        policy_name = 'speed_policy_1p8.json'
         policy_path = tools / policy_name
-        expected_max = 1.6 if args.dual_lidar else 1.8
+        expected_max = 1.8
     require(policy_path.is_file(), '缺失速度策略文件 ' + policy_path.name)
     policy = json.loads(policy_path.read_text())
     policy_levels = policy.get('levels')

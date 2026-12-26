@@ -28,19 +28,13 @@ esac
 
 # Optional deployment overrides (no file edits needed):
 #   SENTRY_NAV_SPEED_POLICY=rl|rule (default rl)
-#   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20,1.40,1.60 (dual)
-#                          0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80 (single)
-#   SENTRY_NAV_SPEED_POLICY_FILE=<path> (default follows dual_lidar)
+#   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80
+#   SENTRY_NAV_SPEED_POLICY_FILE=<path> (default speed_policy_1p8.json)
 #   SENTRY_NAV_DUAL_LIDAR=1|0 (default 1: MID360S + T100; 0: MID360S only)
 speed_policy=${SENTRY_NAV_SPEED_POLICY:-rl}
 dual_lidar=${SENTRY_NAV_DUAL_LIDAR:-1}
-if [[ $dual_lidar == 1 ]]; then
-    default_speed_levels='0.0,0.15,0.30,0.50,0.80,1.20,1.40,1.60'
-    default_policy_file="$tools/speed_policy_dual_1p6.json"
-else
-    default_speed_levels='0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80'
-    default_policy_file="$tools/speed_policy_1p8.json"
-fi
+default_speed_levels='0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80'
+default_policy_file="$tools/speed_policy_1p8.json"
 speed_levels=${SENTRY_NAV_SPEED_LEVELS:-$default_speed_levels}
 speed_policy_file=${SENTRY_NAV_SPEED_POLICY_FILE:-$default_policy_file}
 t100_driver=${SENTRY_T100_DRIVER_DIR:-$HOME/t100_lidar_driver}

@@ -38,10 +38,9 @@ python3 rl_speed_train.py \
 - `tools/speed_policy_dual_1p6.json`：新训练的双雷达降速 RL 策略。
 - `tools/start_nav.sh`：
   - `SENTRY_NAV_DUAL_LIDAR` 默认改为 `1`（双雷达优先；仍可显式 `=0` 回退单雷达）。
-  - 双雷达默认速度档位 `0.0,0.15,0.30,0.50,0.80,1.20,1.40,1.60`，默认策略文件 `speed_policy_dual_1p6.json`。
-  - 单雷达默认保持 `0.0,...,1.60,1.80` 和 `speed_policy_1p8.json`。
+  - 后续按需求将默认速度档位恢复为最高档 `0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80` 及 `speed_policy_1p8.json`（双雷达默认策略沿用）；`speed_policy_dual_1p6.json` 保留可通过 `SENTRY_NAV_SPEED_POLICY_FILE` 显式使用。
   - 新增 `SENTRY_NAV_SPEED_POLICY_FILE` 覆盖；自定义 `SENTRY_NAV_SPEED_LEVELS` 时要求同时指定策略文件或使用 `rule`，避免 levels/Q 行不匹配。
-- `tools/navigation_diagnostics/nav_preflight.py`：按双/单雷达校验对应策略文件和最高档（1.6 / 1.8），支持策略文件覆盖。
+- `tools/navigation_diagnostics/nav_preflight.py`：默认校验 `speed_policy_1p8.json` 和最高档 1.8，支持策略文件覆盖。
 
 ## 验证
 
