@@ -1,0 +1,26 @@
+{
+  "source": "wp_save.csv",
+  "map": "b105",
+  "algorithm": "TSP order + tdt-nav-kit YAstar + MinimumSnap(OSQP/SFC)",
+  "order_original_ids": [
+    0,
+    3,
+    4,
+    7,
+    8,
+    9,
+    6,
+    5,
+    2,
+    1
+  ],
+  "n_waypoints": 10,
+  "n_path_points": 91,
+  "path_length_m": 16.82,
+  "min_wall_clearance_m": 0.618,
+  "max_curvature_inv_m": 0.989,
+  "max_speed_mps": 1.8,
+  "max_acc_mps2": 4.5,
+  "collision_check": "0 collision segments on 0.40m-inflated b105 map",
+  "waypoints_exact": true
+}
