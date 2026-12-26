@@ -1,64 +1,50 @@
-# b105 wp_save 路点优化（TDT nav-kit 方法）
+# b105 wp_save 路点优化（TDT nav-kit 方法，保持原顺序）
 
-目标：访问 `wp_save.csv` 全部 10 个路点，每点精确经过，途中不停车/不减速到 0，尽量缩短总时间。
+目标：**严格按照 `wp_save.csv` 原始顺序 0 → 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 经过每个路点**，途中不停车，尽量缩短总时间。（之前尝试过重新排序访问被否定，已恢复原顺序约束。）
 
 ## 方法
 
-- **访问顺序**：对 10 个点做精确最短哈密顿路径（Held-Karp/TSP），按地图膨胀后可通行性校验段间直线。
-- **前端搜索**：使用 `tdt-nav-kit` 的 `YAstar` 对每段做 A* 路径搜索与碰撞检查；当前 b105 地图所有直线段均无碰撞（真实路径均由原路点直接构成）。
-- **后端平滑**：使用 `tdt-nav-kit` 的 `MinimumSnap`（6 阶、3 阶平滑、OSQP + 方形安全走廊），将每个原始路点设为强制位置约束（`autoCorridor=false`，零尺寸走廊），首尾速度约束为 0，中途路点速度自由；在 `0.40 m` 膨胀障碍地图上求解，碰撞段数为 0。
-- 参数：`max_speed=1.8 m/s`，`max_acc=4.5 m/s²`，地图分辨率 0.05 m。
+- 顺序固定为 `wp_save.csv` 原顺序，不做重排。
+- **前端搜索/碰撞校验**：`tdt-nav-kit` 的 `YAstar` 对相邻路点做 A* 搜索并验证直线段无碰撞。
+- **后端平滑**：`tdt-nav-kit` 的 `MinimumSnap`（6 阶、3 阶平滑、OSQP + 方形安全走廊），每个原始路点设为精确位置约束（`autoCorridor=false`，零尺寸走廊），首尾速度约束为 0，中间路点速度自由；`max_speed=1.8 m/s`、`max_acc=4.5 m/s²`；障碍膨胀 0.40 m（机器人半径 0.4 m）。
 
 ## 优化结果
 
-- 原始 `wp_save.csv` 顺序长度：**38.732 m**
-- 优化后顺序（原始 id）：
-  `0 → 3 → 4 → 7 → 8 → 9 → 6 → 5 → 2 → 1`
-  （等价反向：`1 → 2 → 5 → 6 → 9 → 8 → 7 → 4 → 3 → 0`）
-- 平滑轨迹长度：**16.820 m**（比原顺序缩短约 **56.6%**）
-- 平滑轨迹点数：91；每个原始路点到轨迹的最近距离：**0 mm**
-- 最小原始地图障碍物距离：**0.618 m**（机器人半径 0.4 m）
-- 最大曲率：约 **0.99 1/m**（按 1.8 m/s 估算侧向加速度约 3.2 m/s²，低于当前速度限制器 `lat_accel=4.0`）
-- TDT MinimumSnap 求解：`success=1, iter=1, collision_segments=0`，求解耗时 <1 ms
-- 当前速度限制器（1.8 档）模型下模拟整条轨迹约 **12.7 s**（实际时间取决于实车底盘/定位与速度限制器状态）
+- 原始顺序折线长度：**38.732 m**
+- 平滑轨迹长度：**40.671 m**（91 点；绕角平滑增加约 5%）
+- 10 个原始路点全部精确经过（最近距离 0 mm），中间路点速度约 1.0–1.4 m/s、不会停 0
+- 最小障碍物距离：**0.600 m**
+- 最大曲率：约 **2.05 1/m**（在 1.8 m/s 上限下由速度限制器曲率上限自动限速，不触发停车）
+- 速度限制器/侧向加速度模型下模拟整条轨迹约 **23.2 s**（仅估算，实际取决于实车底盘/定位）
+- TDT 求解：`success=1, iter=1, collision_segments=0`，求解耗时 <1 ms
+- 可视化：`optimized_path.png`（绿点为原顺序 0..9，红线为平滑轨迹）
 
 ## 输出文件
 
-- `~/maps/b105/wp_save_optimized.csv`：按优化访问顺序重排的 10 个原始路点（id 重新编号，保留原朝向、command 为空）
-- `~/maps/b105/wp_save_smooth_route.csv`：`map` 系稠密平滑轨迹（91 点，`x,y`），供 `FollowPath` 连续跟踪
-- `~/maps/b105/wp_save_smooth_route.json`：参数和指标摘要
-- `docs/2026-12-26/b105_route_optimization/optimized_path.png`：轨迹可视化
-- `tools/navigation_diagnostics/tdt_route_follow.py`：通过 Nav2 `controller_server` 的 `/follow_path` action 连续跟踪平滑轨迹，同时把同一轨迹发布到 `/plan` 供 `context_speed_limiter` 使用；不发布 `/cmd_vel` 或 `/cmd_shoot`
+- `~/maps/b105/wp_save_smooth_route.csv`：map 系稠密平滑轨迹（91 点，`x,y`），从原路点 0 开始到 9 结束
+- `~/maps/b105/wp_save_optimized.csv`：原顺序路点副本（未重排）
+- `~/maps/b105/wp_save_smooth_route.json`：参数/指标摘要
+- `tools/navigation_diagnostics/tdt_route_follow.py`：经 controller_server `/follow_path` 连续跟踪轨迹，同时向 `/plan` 发布同一路径供速度限制器使用；不发布 `/cmd_vel` 或 `/cmd_shoot`
 
-## 实车运行
+## 实车运行方式
 
-先正常启动导航并完成 RViz 定位（b105 地图）：
+先启动导航并在 RViz 定位：
 
 ```bash
 bash ~/start_nav.sh map /home/paimiomio/maps/b105
 ```
 
-然后执行轨迹跟踪（自动选择较近的轨迹端点方向）：
+如果机器人从路点 0 附近开始，直接执行：
 
 ```bash
 source ~/ros_ws/nav_releases/0257199-kkRjzgPn/src/tools/nav_env.sh
 python3 ~/ros_ws/nav_releases/0257199-kkRjzgPn/src/tools/navigation_diagnostics/tdt_route_follow.py \
-  $HOME/maps/b105/wp_save_smooth_route.csv
+  $HOME/maps/b105/wp_save_smooth_route.csv --no-auto-direction
 ```
 
-- 若想强制从文件起点开始：加 `--no-auto-direction`
-- 若想反向跑：加 `--reverse`
-- 路径通过 Nav2 `FollowPath` 连续跟踪，中间路点不会触发到达减速/停车；终点仍按正常到点逻辑减速。
+如果机器人不在路点 0 附近（例如在 home_site 房间），需要先用定位位姿拼接到路点 0 的 A* 接近段重新生成轨迹，再执行；可通过 `--record-csv` 记录实际轨迹并核验每个路点的最近通过距离。
 
-## 实车运行记录（2026-12-26 23:16）
+## 说明
 
-- 地图：`/home/paimiomio/maps/b105`，双雷达，默认 1.8 m/s RL 策略
-- 起点：当时 RViz 定位位姿 `(-2.932, -2.680)`（home_site 房间），经 TDT 重新生成含跨房间门洞的完整平滑轨迹 `wp_save_smooth_route_current.csv`（121 点，23.46 m）
-- 指令：
-  ```bash
-  python3 .../tdt_route_follow.py ~/maps/b105/wp_save_smooth_route_current.csv \
-    --no-auto-direction --goal-timeout 60
-  ```
-- 结果：`FollowPath RESULT status=4 (SUCCEEDED) elapsed=21.26s`，最终 map 位姿约 `(1.052, -5.287)`（终点路点 1 附近）
-- 反馈速度：平均约 1.57 m/s，最大约 1.97 m/s；日志无 backup/恢复动作；无 `/cmd_shoot` 发布
-- 问题与修复：运行约 18 s 后 `controller_server` 持续报 `Extrapolation Error ... Requested time 1798298172.108`（长轨迹 FollowPath goal 使用发送时刻时间戳，超过 TF 缓存窗口）；已在 `tdt_route_follow.py` 把 FollowPath goal 路径时间戳改为 0，并增加 `--record-csv`。第二次验证运行因导航栈被外部停止（所有节点收到 SIGINT）而 0.64 s 后 ABORTED，此修复留待下次实车复测；当前导航栈已停止，无托管进程。
+- 之前一次实车运行访问顺序为优化后的重排顺序，不符合“按原顺序经过每个路点”的要求；该次结果仅验证跟随器可用，不能作为本次路点任务结果。
+- `tdt_route_follow.py` 已将 FollowPath goal 路径时间戳设为 0，避免长轨迹运行超过 TF 缓存后出现 `Extrapolation Error`。
