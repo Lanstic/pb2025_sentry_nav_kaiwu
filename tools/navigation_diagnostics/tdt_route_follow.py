@@ -22,7 +22,7 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Path
 from nav2_msgs.action import FollowPath
 
@@ -99,10 +99,20 @@ class RouteFollower(Node):
         self.finished = False
         self.tf_buffer = None
         self.tf_listener = None
-        if args.auto_direction or args.reverse:
+        self.record_file = None
+        self.record_writer = None
+        self.record_count = 0
+        self.last_cmd = None
+        if args.record_csv:
+            self.record_file = open(args.record_csv, 'w', newline='', encoding='utf-8')
+            self.record_writer = csv.writer(self.record_file)
+            self.record_writer.writerow(['wall', 'x', 'y', 'yaw', 'cmd_vx', 'cmd_vy', 'cmd_wz'])
+        if args.auto_direction or args.reverse or args.record_csv:
             import tf2_ros
             self.tf_buffer = tf2_ros.Buffer()
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        self.create_subscription(
+            Twist, '/cmd_vel_speed_limited', self._on_cmd, 10)
         self.get_logger().info(
             'route points=%d length=%.2fm frame=%s -> action=%s plan=%s' % (
                 len(self.pts), polyline_length(self.pts), self.frame_id,
@@ -115,6 +125,29 @@ class RouteFollower(Node):
         self.last_plan = now
         self.plan_pub.publish(build_path(
             self.pts, self.frame_id, self.get_clock().now().to_msg()))
+
+    def _on_cmd(self, msg):
+        self.last_cmd = (float(msg.linear.x), float(msg.linear.y), float(msg.angular.z))
+
+    def _record_pose(self):
+        if self.record_writer is None or self.tf_buffer is None:
+            return
+        try:
+            t = self.tf_buffer.lookup_transform(
+                self.frame_id, 'base_footprint', rclpy.time.Time())
+        except Exception:
+            return
+        tr = t.transform.translation
+        q = t.transform.rotation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                         1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        vx, vy, wz = self.last_cmd if self.last_cmd else (0.0, 0.0, 0.0)
+        self.record_writer.writerow([
+            f'{time.time():.3f}', f'{tr.x:.5f}', f'{tr.y:.5f}', f'{yaw:.5f}',
+            f'{vx:.4f}', f'{vy:.4f}', f'{wz:.4f}'])
+        self.record_count += 1
+        if self.record_count % 10 == 0:
+            self.record_file.flush()
 
     def _lookup_robot_xy(self):
         if self.tf_buffer is None:
@@ -158,13 +191,17 @@ class RouteFollower(Node):
             return 2
         self._publish_plan(force=True)
         goal = FollowPath.Goal()
-        goal.path = build_path(self.pts, self.frame_id, self.get_clock().now().to_msg())
+        # Zero stamp makes Nav2 transform the long FollowPath goal with the
+        # latest TF each cycle instead of a timestamp that expires from the
+        # 10 s TF cache during a long run.
+        goal.path = build_path(self.pts, self.frame_id, rclpy.time.Time().to_msg())
         goal.controller_id = self.controller_id
         goal.goal_checker_id = self.goal_checker_id
         send_future = self.client.send_goal_async(goal, feedback_callback=self.on_feedback)
         while rclpy.ok() and not send_future.done():
             rclpy.spin_once(self, timeout_sec=0.05)
             self._publish_plan()
+            self._record_pose()
         if not send_future.done():
             self.get_logger().error('SEND_TIMEOUT')
             return 3
@@ -182,6 +219,7 @@ class RouteFollower(Node):
                 return 5
             rclpy.spin_once(self, timeout_sec=0.05)
             self._publish_plan()
+            self._record_pose()
         if not result_future.done():
             return 6
         status = int(result_future.result().status)
@@ -196,6 +234,9 @@ class RouteFollower(Node):
             'RESULT status=%d (%s) elapsed=%.2fs' % (
                 status, names.get(status, 'UNKNOWN'), elapsed))
         self.finished = True
+        if self.record_file is not None:
+            self.record_file.flush()
+            self.get_logger().info('recorded pose samples=%d' % self.record_count)
         return 0 if status == int(GoalStatus.STATUS_SUCCEEDED) else 7
 
     def cancel(self):
@@ -220,6 +261,7 @@ def main(argv=None):
     ap.add_argument('--goal-checker-id', default='general_goal_checker')
     ap.add_argument('--plan-publish-hz', type=float, default=2.0)
     ap.add_argument('--goal-timeout', type=float, default=180.0)
+    ap.add_argument('--record-csv', default='', help='optional CSV path for TF pose + speed limiter command samples')
     ap.add_argument('--reverse', action='store_true', help='reverse route order')
     ap.add_argument('--no-auto-direction', dest='auto_direction', action='store_false',
                     default=True, help='do not choose direction by current robot pose')
@@ -243,6 +285,8 @@ def main(argv=None):
     finally:
         if stopping:
             node.cancel()
+        if node.record_file is not None:
+            node.record_file.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

@@ -49,3 +49,16 @@ python3 ~/ros_ws/nav_releases/0257199-kkRjzgPn/src/tools/navigation_diagnostics/
 - 若想强制从文件起点开始：加 `--no-auto-direction`
 - 若想反向跑：加 `--reverse`
 - 路径通过 Nav2 `FollowPath` 连续跟踪，中间路点不会触发到达减速/停车；终点仍按正常到点逻辑减速。
+
+## 实车运行记录（2026-12-26 23:16）
+
+- 地图：`/home/paimiomio/maps/b105`，双雷达，默认 1.8 m/s RL 策略
+- 起点：当时 RViz 定位位姿 `(-2.932, -2.680)`（home_site 房间），经 TDT 重新生成含跨房间门洞的完整平滑轨迹 `wp_save_smooth_route_current.csv`（121 点，23.46 m）
+- 指令：
+  ```bash
+  python3 .../tdt_route_follow.py ~/maps/b105/wp_save_smooth_route_current.csv \
+    --no-auto-direction --goal-timeout 60
+  ```
+- 结果：`FollowPath RESULT status=4 (SUCCEEDED) elapsed=21.26s`，最终 map 位姿约 `(1.052, -5.287)`（终点路点 1 附近）
+- 反馈速度：平均约 1.57 m/s，最大约 1.97 m/s；日志无 backup/恢复动作；无 `/cmd_shoot` 发布
+- 问题与修复：运行约 18 s 后 `controller_server` 持续报 `Extrapolation Error ... Requested time 1798298172.108`（长轨迹 FollowPath goal 使用发送时刻时间戳，超过 TF 缓存窗口）；已在 `tdt_route_follow.py` 把 FollowPath goal 路径时间戳改为 0，并增加 `--record-csv`。第二次验证运行因导航栈被外部停止（所有节点收到 SIGINT）而 0.64 s 后 ABORTED，此修复留待下次实车复测；当前导航栈已停止，无托管进程。
