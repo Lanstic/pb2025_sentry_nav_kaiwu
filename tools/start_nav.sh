@@ -28,11 +28,21 @@ esac
 
 # Optional deployment overrides (no file edits needed):
 #   SENTRY_NAV_SPEED_POLICY=rl|rule (default rl)
-#   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80
-#   SENTRY_NAV_DUAL_LIDAR=1|0 (default 0: MID360S only; 1: MID360S + T100)
+#   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20,1.40,1.60 (dual)
+#                          0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80 (single)
+#   SENTRY_NAV_SPEED_POLICY_FILE=<path> (default follows dual_lidar)
+#   SENTRY_NAV_DUAL_LIDAR=1|0 (default 1: MID360S + T100; 0: MID360S only)
 speed_policy=${SENTRY_NAV_SPEED_POLICY:-rl}
-speed_levels=${SENTRY_NAV_SPEED_LEVELS:-0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80}
-dual_lidar=${SENTRY_NAV_DUAL_LIDAR:-0}
+dual_lidar=${SENTRY_NAV_DUAL_LIDAR:-1}
+if [[ $dual_lidar == 1 ]]; then
+    default_speed_levels='0.0,0.15,0.30,0.50,0.80,1.20,1.40,1.60'
+    default_policy_file="$tools/speed_policy_dual_1p6.json"
+else
+    default_speed_levels='0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80'
+    default_policy_file="$tools/speed_policy_1p8.json"
+fi
+speed_levels=${SENTRY_NAV_SPEED_LEVELS:-$default_speed_levels}
+speed_policy_file=${SENTRY_NAV_SPEED_POLICY_FILE:-$default_policy_file}
 t100_driver=${SENTRY_T100_DRIVER_DIR:-$HOME/t100_lidar_driver}
 export SENTRY_T100_DRIVER_DIR="$t100_driver"
 case "$dual_lidar" in
@@ -55,6 +65,10 @@ except Exception:
     raise SystemExit(1)
 ' "$speed_levels")"; then
         echo 'SENTRY_NAV_SPEED_LEVELS 无效（需 0~1.8 的逗号分隔数值）。' >&2
+        exit 2
+    fi
+    if [[ $speed_policy == rl && -n "${SENTRY_NAV_SPEED_LEVELS:-}" && -z "${SENTRY_NAV_SPEED_POLICY_FILE:-}" && $speed_levels != "$default_speed_levels" ]]; then
+        echo '自定义 SENTRY_NAV_SPEED_LEVELS 时需同时设置 SENTRY_NAV_SPEED_POLICY_FILE，或使用 SENTRY_NAV_SPEED_POLICY=rule。' >&2
         exit 2
     fi
 fi
@@ -251,7 +265,7 @@ speed_limit_args=(
 )
 if [[ $speed_policy == rl ]]; then
     speed_limit_args+=(
-        -p "policy_file:=$tools/speed_policy_1p8.json"
+        -p "policy_file:=$speed_policy_file"
         -p continuous_target:=true
         -p policy_temperature:=0.050000
         -p policy_floor_fraction:=0.750000

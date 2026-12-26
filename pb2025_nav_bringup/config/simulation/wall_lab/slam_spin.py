@@ -57,7 +57,7 @@ def low_mask(points, world):
 
 
 def drive_one_tick(arena, state, path, speed, spin_rate, gimbal_gain, gimbal_max_rate=3.,
-                   yaw_drift_per_m=0.):
+                   yaw_drift_per_m=0., gimbal_mode='tangent', gimbal_search_rate=2*np.pi/4.):
     pos = state[1:3]
     i = int(np.argmin(np.linalg.norm(path - pos, axis=1)))
     tangent = path[min(i+10, len(path)-1)] - path[max(0, i-10)]
@@ -73,7 +73,19 @@ def drive_one_tick(arena, state, path, speed, spin_rate, gimbal_gain, gimbal_max
     if moving and yaw_drift_per_m:
         spin += yaw_drift_per_m * speed
     if moving:
-        rate = -state[6] + np.clip(gimbal_gain*wrap(axis-state[3]-state[7]), -1.2, 1.2)
+        if gimbal_mode == 'tangent':
+            # 光轴跟踪路径切线（旧实验的云台独立控制）
+            rate = -state[6] + np.clip(
+                gimbal_gain*wrap(axis-state[3]-state[7]), -1.2, 1.2)
+        elif gimbal_mode == 'hold':
+            # 仅抵消底盘自转，保持云台世界朝向
+            rate = -state[6]
+        elif gimbal_mode == 'reverse-search':
+            # 自瞄巡敌：云台世界 yaw 以 -gimbal_search_rate 匀速整圈反转，
+            # 与底盘正向小陀螺相反；关节相对速率需叠加底盘转速。
+            rate = -abs(gimbal_search_rate) - state[6]
+        else:
+            raise ValueError(f'unknown gimbal mode: {gimbal_mode}')
         rate = float(np.clip(rate, -gimbal_max_rate, gimbal_max_rate))
     else:
         rate = 0.0
@@ -123,7 +135,9 @@ def run(opt):
                         opt.speed if t >= 0 else 0.,
                         opt.spin_rate if t >= 0 else 0., opt.gimbal_gain,
                         opt.gimbal_max_rate,
-                        float(getattr(opt, 'wheel_yaw_drift_per_m', 0.)))
+                        float(getattr(opt, 'wheel_yaw_drift_per_m', 0.)),
+                        getattr(opt, 'gimbal_mode', 'tangent'),
+                        getattr(opt, 'gimbal_search_rate', 2*np.pi/4.))
                     states.append(nxt)
                 states = np.array(states)
                 state = states[-1]
@@ -221,6 +235,29 @@ def run(opt):
         axis_target = float(np.arctan2(tangent[1], tangent[0]) - np.pi/2)
         axis_err.append(abs(np.degrees(wrap(float(row[3]) + float(row[7]) - axis_target))))
     axis_err = np.asarray(axis_err, float)
+    # 实际云台关节/世界 yaw 速率（来自 Gazebo 真值状态）
+    if len(h) > 1:
+        ht = h[:, 0]
+        hjoint = np.unwrap(h[:, 7])
+        hworld = np.unwrap(h[:, 3] + h[:, 7])
+        dht = np.diff(ht)
+        valid_dt = dht > 1e-6
+        joint_rate = np.diff(hjoint)[valid_dt] / dht[valid_dt]
+        world_rate = np.diff(hworld)[valid_dt] / dht[valid_dt]
+        mid_t = 0.5*(ht[:-1] + ht[1:])[valid_dt]
+        active_rate = mid_t >= (WARM*.05)
+        joint_rate = joint_rate[active_rate]
+        world_rate = world_rate[active_rate]
+    else:
+        joint_rate = world_rate = np.asarray([], float)
+    if len(h):
+        moving_indices = h[:, 0] >= (WARM*.05)
+        gimbal_world_sweep_deg = (
+            float(np.degrees(np.unwrap(h[moving_indices, 3] + h[moving_indices, 7])[-1]
+                             - np.unwrap(h[moving_indices, 3] + h[moving_indices, 7])[0]))
+            if moving_indices.any() else 0.)
+    else:
+        gimbal_world_sweep_deg = 0.
     max_gap_ms = round(1000*float(gaps.max()) if len(gaps) else 0., 2)
     loc_pass = bool(len(delivered) == len(active) and max_gap_ms <= 125.)
     localization = dict(
@@ -232,6 +269,15 @@ def run(opt):
         spin_mean=float(spin.mean()) if len(spin) else 0.,
         spin_max=float(spin.max()) if len(spin) else 0.,
         gimbal_axis95_deg=percentiles(axis_err, 95)[0],
+        gimbal_mode=getattr(opt, 'gimbal_mode', 'tangent'),
+        gimbal_search_rate=float(getattr(opt, 'gimbal_search_rate', 0.)),
+        gimbal_joint_rate_mean=float(joint_rate.mean()) if len(joint_rate) else 0.,
+        gimbal_joint_rate_min=float(joint_rate.min()) if len(joint_rate) else 0.,
+        gimbal_joint_rate_max=float(joint_rate.max()) if len(joint_rate) else 0.,
+        gimbal_world_rate_mean=float(world_rate.mean()) if len(world_rate) else 0.,
+        gimbal_world_rate_min=float(world_rate.min()) if len(world_rate) else 0.,
+        gimbal_world_rate_max=float(world_rate.max()) if len(world_rate) else 0.,
+        gimbal_world_sweep_deg=gimbal_world_sweep_deg,
     )
 
     variants = {}
@@ -333,6 +379,10 @@ if __name__ == '__main__':
     parser.add_argument('--speed', type=float, default=.20)
     parser.add_argument('--gimbal-gain', type=float, default=8.)
     parser.add_argument('--gimbal-max-rate', type=float, default=3.)
+    parser.add_argument('--gimbal-mode', choices=('tangent', 'hold', 'reverse-search'),
+                        default='tangent')
+    parser.add_argument('--gimbal-search-rate', type=float, default=2*np.pi/4.,
+                        help='reverse-search 云台世界 yaw 扫描角速率幅值，默认 4s/圈')
     parser.add_argument('--frames', type=int, default=300)
     parser.add_argument('--scan-stride', type=int, default=8)
     parser.add_argument('--seed', type=int, default=42)
@@ -346,4 +396,6 @@ if __name__ == '__main__':
     if not (0 <= args.spin_rate <= 5. and 0 < args.speed <= .30 and
             args.frames <= 330 and args.scan_stride >= 1):
         parser.error('invalid spin/speed/frames/stride')
+    if args.gimbal_search_rate <= 0:
+        parser.error('gimbal-search-rate must be positive')
     run(args)

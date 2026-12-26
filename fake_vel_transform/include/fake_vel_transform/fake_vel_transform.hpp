@@ -15,6 +15,7 @@
 #ifndef FAKE_VEL_TRANSFORM__FAKE_VEL_TRANSFORM_HPP_
 #define FAKE_VEL_TRANSFORM__FAKE_VEL_TRANSFORM_HPP_
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -114,6 +115,13 @@ private:
   std::mutex cmd_vel_mutex_;
   geometry_msgs::msg::Twist::SharedPtr latest_cmd_vel_;
   double current_robot_base_angle_{0.0};
+  std::atomic<double> world_cmd_latency_s_{0.10};
+  double last_odometry_yaw_{0.0};
+  double last_odometry_stamp_age_s_{0.0};
+  bool has_odometry_yaw_{false};
+  double imu_yaw_rate_{0.0};
+  double odom_yaw_rate_{0.0};
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_;
   std::chrono::steady_clock::time_point last_odometry_received_{};
   std::chrono::steady_clock::time_point last_velocity_received_{};
   int64_t last_odometry_stamp_{0};

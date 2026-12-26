@@ -14,18 +14,19 @@
 
 #include "sensor_scan_generation/sensor_scan_generation.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include "pcl_ros/transforms.hpp"
+#include "tf2/utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 namespace sensor_scan_generation
 {
 
 constexpr int64_t MAX_TF_LEAD_NS = 150000000;
-// 动态底盘 TF 由关节话题驱动，时间戳可能比里程计晚几十毫秒；
-// 查询时间主动回退一小段，避免 "extrapolation into the future" 丢帧。
-constexpr int64_t TF_QUERY_BACKOFF_NS = 40000000;
+// Cap the extrapolated joint rotation when only a slightly stale TF is available.
+constexpr double MAX_TF_EXTRAPOLATION_RAD = 0.8;
 
 SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & options)
 : Node("sensor_scan_generation", options)
@@ -97,10 +98,9 @@ void SensorScanGenerationNode::odometryHandler(
   tf2::Transform tf_odom_to_robot_base;
   tf2::Transform tf_odom_to_lidar;
   tf2::fromMsg(odometry_msg->pose.pose, tf_odom_to_lidar);
-  const rclcpp::Time query_stamp(pose_stamp.nanoseconds() - TF_QUERY_BACKOFF_NS);
   if (
-    !getTransform(lidar_frame_, robot_base_frame_, query_stamp, tf_lidar_to_robot_base) ||
-    !getTransform(lidar_frame_, base_frame_, query_stamp, tf_lidar_to_chassis))
+    !getTransform(lidar_frame_, robot_base_frame_, pose_stamp, tf_lidar_to_robot_base) ||
+    !getTransform(lidar_frame_, base_frame_, pose_stamp, tf_lidar_to_chassis))
   {
     return;
   }
@@ -139,18 +139,52 @@ bool SensorScanGenerationNode::getTransform(
   const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time,
   tf2::Transform & out)
 {
+  const auto key = std::make_pair(target_frame, source_frame);
+  auto observe = [&](const geometry_msgs::msg::TransformStamped & msg) {
+    const rclcpp::Time stamp(msg.header.stamp);
+    const double yaw = tf2::getYaw(msg.transform.rotation);
+    auto & state = tf_rate_state_[key];
+    const double dt = (stamp - state.stamp).seconds();
+    if (state.valid && dt > 0.004 && dt < 0.5) {
+      const double dyaw = std::atan2(std::sin(yaw - state.yaw), std::cos(yaw - state.yaw));
+      state.rate = dyaw / dt;
+    }
+    state.valid = true;
+    state.stamp = stamp;
+    state.yaw = yaw;
+  };
   try {
     const auto transform_stamped = tf_buffer_->lookupTransform(target_frame, source_frame, time);
     tf2::fromMsg(transform_stamped.transform, out);
+    observe(transform_stamped);
     return true;
   } catch (const tf2::TransformException & exact_error) {
-    // Hold the last joint transform only across a short forward gap.
+    // The joint TF from the encoder usually arrives a few milliseconds after
+    // the odometry timestamp. Extrapolate the latest TF by its measured yaw
+    // rate instead of holding a fixed 40 ms stale joint angle (which caused a
+    // ~10 degree base-frame error during fast reverse gimbal search).
     try {
       const auto latest = tf_buffer_->lookupTransform(
         target_frame, source_frame, tf2::TimePointZero);
-      const auto lead = time.nanoseconds() - rclcpp::Time(latest.header.stamp).nanoseconds();
-      if (lead >= 0 && lead <= MAX_TF_LEAD_NS) {
+      const rclcpp::Time latest_stamp(latest.header.stamp);
+      if (latest_stamp.nanoseconds() == 0) {
+        // Static transform (e.g. gimbal_yaw -> front_mid360).
         tf2::fromMsg(latest.transform, out);
+        return true;
+      }
+      const double lead_s = (time - latest_stamp).seconds();
+      if (std::fabs(lead_s) <= MAX_TF_LEAD_NS * 1e-9) {
+        tf2::fromMsg(latest.transform, out);
+        auto & state = tf_rate_state_[key];
+        const double rate = state.valid ? state.rate : 0.0;
+        observe(latest);
+        const double delta = std::clamp(
+          rate * lead_s, -MAX_TF_EXTRAPOLATION_RAD, MAX_TF_EXTRAPOLATION_RAD);
+        if (std::fabs(delta) > 1e-6) {
+          tf2::Quaternion correction;
+          correction.setRPY(0.0, 0.0, delta);
+          out = tf2::Transform(correction, tf2::Vector3(0.0, 0.0, 0.0)) * out;
+        }
         return true;
       }
     } catch (const tf2::TransformException &) {

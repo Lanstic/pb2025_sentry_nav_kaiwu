@@ -149,7 +149,7 @@ def validate_pipeline(merged, mode='slam'):
     require(transform['input_cmd_vel_topic'] == 'cmd_vel_speed_limited'
             and transform['output_cmd_vel_topic'] == '/cmd_vel_raw'
             and transform['init_spin_speed'] == 0. and not transform['always_spin']
-            and transform.get('base_frame_mode') == 'gimbal'
+            and transform.get('base_frame_mode') in ('gimbal', 'world')
             and smoother['max_velocity'][:2] == [1.8, 1.8]
             and smoother['min_velocity'][:2] == [-1.8, -1.8],
             '速度话题、平滑器或默认自转配置不匹配')
@@ -192,8 +192,18 @@ def main(args=None):
                 '缺少 T100 全周/采样解锁工具 ' + str(driver / 'tools/mid360_fov.py'))
         require((tools / 't100_driver.sh').is_file(), '缺失 T100 启动脚本 t100_driver.sh')
         require(shutil.which('bash') is not None, '缺失 bash')
-    policy_path = tools/'speed_policy_1p8.json'
-    require(policy_path.is_file(), '缺失速度策略文件 speed_policy_1p8.json')
+    policy_override = os.environ.get('SENTRY_NAV_SPEED_POLICY_FILE', '').strip()
+    if policy_override:
+        policy_path = Path(policy_override)
+        if not policy_path.is_absolute():
+            policy_path = tools / policy_path
+        expected_max = None
+    else:
+        policy_name = ('speed_policy_dual_1p6.json' if args.dual_lidar
+                       else 'speed_policy_1p8.json')
+        policy_path = tools / policy_name
+        expected_max = 1.6 if args.dual_lidar else 1.8
+    require(policy_path.is_file(), '缺失速度策略文件 ' + policy_path.name)
     policy = json.loads(policy_path.read_text())
     policy_levels = policy.get('levels')
     q_values = policy.get('q_values')
@@ -201,7 +211,8 @@ def main(args=None):
             and isinstance(policy_levels, list) and len(policy_levels) >= 2
             and all(isinstance(v, (int, float)) and 0 <= v <= 1.8 + 1e-9
                     for v in policy_levels)
-            and policy_levels[-1] == 1.8 and isinstance(policy.get('bins'), dict)
+            and (expected_max is None or policy_levels[-1] == expected_max)
+            and isinstance(policy.get('bins'), dict)
             and isinstance(q_values, dict) and q_values
             and set(q_values) == set(policy['policy'])
             and all(isinstance(row, list) and len(row) == len(policy_levels)

@@ -550,6 +550,13 @@ class FullChain(Node):
         wz = float(state[6])
         joint = float(state[7])
         lidar = base + joint
+        # auto-aim reverse search: after waypoint/goal is sent, gimbal world
+        # yaw sweeps at -search_rate (opposite positive chassis spin). Before
+        # the goal it holds its current world yaw like the production stack.
+        search_rate = float(getattr(self.opt, 'gimbal_search_rate', 0.0) or 0.0)
+        if search_rate > 0.0 and self.goal_sent_sim_time is not None:
+            rate = -abs(search_rate) - wz
+            return float(np.clip(rate, -self.opt.gimbal_max_rate, self.opt.gimbal_max_rate))
         if self.cmd_gimbal is None or time.monotonic()-self.cmd_gimbal_t > .3:
             target = lidar
         else:
@@ -1018,7 +1025,7 @@ def launch_nodes(opt, params_file, out):
     spawn('lidar_axis_controller', [
         sys.executable, str(ROOT / 'tools/lidar_axis_controller.py'), '--ros-args',
         '-r', '__node:=lidar_axis_controller',
-        '-p', f'enabled:={"false" if getattr(opt, "gimbal_hold", False) else "true"}',
+        '-p', f'enabled:={"false" if (getattr(opt, "gimbal_hold", False) or float(getattr(opt, "gimbal_search_rate", 0.0) or 0.0) > 0.0) else "true"}',
         '-p', 'target_mode:=tangent',
         '-p', f'max_rate:={opt.axis_max_rate}',
         '-p', f'kd:={opt.axis_kd}',
@@ -1367,6 +1374,8 @@ def summarize(node, opt, world, path, goal, params_file):
                       node.plan.poses[-1].pose.position.y])-goal)),
     )
     metrics['dual_lidar'] = bool(getattr(opt, 'dual_lidar', False))
+    metrics['gimbal_search_rate'] = float(getattr(opt, 'gimbal_search_rate', 0.0) or 0.0)
+    metrics['gimbal_hold'] = bool(getattr(opt, 'gimbal_hold', False))
     metrics['t100_mode'] = getattr(opt, 't100_mode', None) if getattr(opt, 'dual_lidar', False) else None
     metrics['t100_points_mean'] = float(np.mean(node.t100_points)) if node.t100_points else None
     metrics['t100_points_max'] = int(np.max(node.t100_points)) if node.t100_points else None
@@ -1658,6 +1667,9 @@ if __name__ == '__main__':
                     help='publish odometry/TF pose delayed by this many ms while joint stays current')
     ap.add_argument('--gimbal-hold', action='store_true',
                     help='hold gimbal world yaw (disable tangent lidar aiming, matching real nav)')
+    ap.add_argument('--gimbal-search-rate', type=float, default=0.0,
+                    help='auto-aim reverse search world yaw rate magnitude (rad/s); '
+                         '>0 disables tangent lidar aiming and sweeps negative after goal')
     ap.add_argument('--fake-base-mode', default='chassis', choices=('chassis', 'gimbal'),
                     help='fake_vel_transform base_frame_mode; gimbal keeps Nav2 frame world-held')
     ap.add_argument('--backup-plugin', default='stock', choices=('stock', 'free_space'),

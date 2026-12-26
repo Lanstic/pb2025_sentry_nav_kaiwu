@@ -63,6 +63,24 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   this->get_parameter("always_spin", always_spin_);
   this->declare_parameter<std::string>("imu_topic", "livox/imu_rotated");
   this->get_parameter("imu_topic", imu_topic_);
+  world_cmd_latency_s_ = this->declare_parameter<double>("world_cmd_latency_s", 0.10);
+  param_callback_ = this->add_on_set_parameters_callback(
+    [this](const std::vector<rclcpp::Parameter> & params) {
+      rcl_interfaces::msg::SetParametersResult result;
+      result.successful = true;
+      for (const auto & parameter : params) {
+        if (parameter.get_name() == "world_cmd_latency_s") {
+          const double value = parameter.as_double();
+          if (!std::isfinite(value) || value < 0.0 || value > 0.5) {
+            result.successful = false;
+            result.reason = "world_cmd_latency_s must be in [0, 0.5]";
+          } else {
+            world_cmd_latency_s_.store(value);
+          }
+        }
+      }
+      return result;
+    });
   imu_sub_ = this->create_subscription<sensor_msgs::msg::Imu>(
     imu_topic_, rclcpp::SensorDataQoS(),
     std::bind(&FakeVelTransform::imuCallback, this, std::placeholders::_1));
@@ -71,8 +89,10 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
 
   chassis_frame_ = declare_parameter<std::string>("chassis_frame", "");
   base_frame_mode_ = declare_parameter<std::string>("base_frame_mode", "chassis");
-  if (base_frame_mode_ != "chassis" && base_frame_mode_ != "gimbal") {
-    throw std::invalid_argument("base_frame_mode must be 'chassis' or 'gimbal'");
+  if (base_frame_mode_ != "chassis" && base_frame_mode_ != "gimbal" &&
+    base_frame_mode_ != "world")
+  {
+    throw std::invalid_argument("base_frame_mode must be 'chassis', 'gimbal' or 'world'");
   }
   if (!chassis_frame_.empty()) {
     if (!spin_while_moving_ || always_spin_ || spin_speed_ != 0.0f ||
@@ -81,8 +101,11 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
       throw std::invalid_argument(
               "Chassis frame requires a distinct frame, odometry-gated commands and zero spin");
     }
-    if (base_frame_mode_ == "gimbal" && fake_robot_base_frame_ == robot_base_frame_) {
-      throw std::invalid_argument("Gimbal base frame mode requires a distinct fake frame");
+    if ((base_frame_mode_ == "gimbal" || base_frame_mode_ == "world") &&
+      fake_robot_base_frame_ == robot_base_frame_)
+    {
+      throw std::invalid_argument(
+              "Gimbal/world base frame mode requires a distinct fake frame");
     }
     const auto joint_topic =
       declare_parameter<std::string>("chassis_joint_topic", "serial/gimbal_joint_state");
@@ -143,6 +166,14 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
 
 void FakeVelTransform::imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg)
 {
+  if (base_frame_mode_ == "world" && std::isfinite(msg->angular_velocity.z)) {
+    // Low-latency lidar/gimbal gyro used to extrapolate the world-mode gimbal
+    // yaw from the delayed odometry sample to command execution time.
+    const double rate = std::clamp(msg->angular_velocity.z, -10.0, 10.0);
+    imu_yaw_rate_ += 0.2 * (rate - imu_yaw_rate_);
+    last_imu_wall_ = std::chrono::steady_clock::now();
+    imu_ready_ = true;
+  }
   if (!chassis_frame_.empty()) {
     return;
   }
@@ -204,6 +235,17 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
       std::isfinite(p.x) && std::isfinite(p.y))
     {
       const auto received = std::chrono::steady_clock::now();
+      double stamp_age_s =
+        (this->get_clock()->now() - rclcpp::Time(msg->header.stamp)).seconds();
+      if (!std::isfinite(stamp_age_s) || stamp_age_s < 0.0) {
+        stamp_age_s = 0.0;
+      }
+      stamp_age_s = std::min(stamp_age_s, 0.35);
+      const double odom_rate = msg->twist.twist.angular.z;
+      if (std::isfinite(odom_rate)) {
+        const double rate = std::clamp(odom_rate, -10.0, 10.0);
+        odom_yaw_rate_ += 0.5 * (rate - odom_yaw_rate_);
+      }
       if (received - last_odometry_received_ > ODOMETRY_TIMEOUT ||
         stamp - last_odometry_stamp_ > 500000000)
       {
@@ -233,10 +275,16 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
           joint_at_odom = chassis_joint_yaw_;
         }
         if (base_frame_mode_ == "gimbal") {
-          // Keep the Nav2 base frame aligned with the world-hold gimbal so a
-          // stale pose cannot rotate commands while the chassis spins.
+          // Keep the Nav2 base frame aligned with the gimbal.
           current_robot_base_angle_ = 0.0;
           feedback_joint_yaw_ = joint_at_odom;
+        } else if (base_frame_mode_ == "world") {
+          // Keep the Nav2 base frame world-fixed even while the gimbal sweeps
+          // for auto-aim. Commands are rotated into the gimbal frame at
+          // execution time using the latest gimbal yaw, so gimbal rotation and
+          // command latency no longer rotate the requested world velocity.
+          current_robot_base_angle_ = yaw;
+          feedback_joint_yaw_ = joint_at_odom - yaw;
         } else {
           current_robot_base_angle_ = joint_at_odom;
           feedback_joint_yaw_ = 0.0;
@@ -252,6 +300,9 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
         current_robot_base_angle_ = yaw;  // IMU 断流时退回 odom
       }
       last_odometry_stamp_ = stamp;
+      last_odometry_yaw_ = yaw;
+      last_odometry_stamp_age_s_ = stamp_age_s;
+      has_odometry_yaw_ = true;
       last_odometry_received_ = received;
       // Match the upstream odom-to-base transform's measurement time.
       publishTransform(rclcpp::Time(msg->header.stamp));
@@ -296,7 +347,7 @@ void FakeVelTransform::publishFakeOdometry(
   {
     const double mx = chassis_motion_->linear.x;
     const double my = chassis_motion_->linear.y;
-    if (base_frame_mode_ == "gimbal") {
+    if (base_frame_mode_ == "gimbal" || base_frame_mode_ == "world") {
       const double c = std::cos(feedback_joint_yaw_);
       const double s = std::sin(feedback_joint_yaw_);
       output.twist.twist.linear.x = mx * c + my * s;
@@ -333,8 +384,30 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
       return;
     }
 
+    double world_cmd_yaw = current_robot_base_angle_;
+    if (base_frame_mode_ == "world" && has_odometry_yaw_) {
+      // The odometry sample and the relay/firmware path both add latency.
+      // Extrapolate the gimbal yaw with the low-latency IMU rate so the
+      // firmware's R(+joint) rotation cancels the gimbal yaw at execution
+      // time, not at the stale odometry timestamp.
+      const auto received_age = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - last_odometry_received_).count();
+      double age = last_odometry_stamp_age_s_ + std::max(0.0, received_age);
+      if (!std::isfinite(age) || age < 0.0) {
+        age = 0.0;
+      }
+      age = std::min(age, 0.35);
+      const bool imu_fresh =
+        imu_ready_ && last_imu_wall_ != std::chrono::steady_clock::time_point{} &&
+        std::chrono::steady_clock::now() - last_imu_wall_ < std::chrono::milliseconds(300);
+      const double rate = imu_fresh ? imu_yaw_rate_ : odom_yaw_rate_;
+      const double latency = std::clamp(world_cmd_latency_s_.load(), 0.0, 0.4);
+      const double lead = std::min(0.5, age + latency);
+      world_cmd_yaw = last_odometry_yaw_ + rate * lead;
+    }
     const double yaw_diff = (base_frame_mode_ == "gimbal") ? 0.0 :
-      (chassis_frame_.empty() ? current_robot_base_angle_ : chassis_joint_yaw_);
+      (base_frame_mode_ == "world" ? world_cmd_yaw :
+      (chassis_frame_.empty() ? current_robot_base_angle_ : chassis_joint_yaw_));
     const auto command = transformVelocity(msg, yaw_diff);
     fixed_motion_active_ = command.linear.x != 0.0 || command.linear.y != 0.0;
     cmd_vel_chassis_pub_->publish(command);

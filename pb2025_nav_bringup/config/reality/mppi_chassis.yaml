@@ -70,7 +70,10 @@ fake_vel_transform:
     chassis_joint_topic: serial/gimbal_joint_state
     chassis_yaw_joint: gimbal_yaw_odom_joint
     chassis_motion_topic: serial/robot_motion
-    base_frame_mode: gimbal
+    base_frame_mode: world
+    # 世界系指令用低延迟 IMU 角速度把 /odometry 的云台 yaw 外推到执行时刻，
+    # 补偿反向巡敌时云台 yaw 变化 × 通信/下位机延迟造成的系统性方向偏差。
+    world_cmd_latency_s: 0.10
     # 必须先到 /cmd_vel_raw，再由 chassis_drive 继电器（自转/世界系保持）转发到 /cmd_vel
     output_cmd_vel_topic: /cmd_vel_raw
 

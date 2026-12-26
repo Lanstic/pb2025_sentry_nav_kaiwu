@@ -15,8 +15,10 @@
 #ifndef SENSOR_SCAN_GENERATION__SENSOR_SCAN_GENERATION_HPP_
 #define SENSOR_SCAN_GENERATION__SENSOR_SCAN_GENERATION_HPP_
 
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "message_filters/subscriber.h"
 #include "message_filters/sync_policies/approximate_time.h"
@@ -48,6 +50,15 @@ private:
   bool getTransform(
     const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time,
     tf2::Transform & out);
+
+  struct TfRateState
+  {
+    bool valid{false};
+    rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
+    double yaw{0.0};
+    double rate{0.0};
+  };
+  std::map<std::pair<std::string, std::string>, TfRateState> tf_rate_state_;
 
   // TF 查询失败时不要发布单位阵（会表现为位姿跳到原点），直接跳过该周期。
   tf2::Transform previous_transform_;
