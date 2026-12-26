@@ -48,3 +48,32 @@ python3 ~/ros_ws/nav_releases/0257199-kkRjzgPn/src/tools/navigation_diagnostics/
 
 - 之前一次实车运行访问顺序为优化后的重排顺序，不符合“按原顺序经过每个路点”的要求；该次结果仅验证跟随器可用，不能作为本次路点任务结果。
 - `tdt_route_follow.py` 已将 FollowPath goal 路径时间戳设为 0，避免长轨迹运行超过 TF 缓存后出现 `Extrapolation Error`。
+
+## 实车运行记录（2026-12-26 23:30，原顺序）
+
+流程：
+1. 启动 `bash ~/start_nav.sh map /home/paimiomio/maps/b105`，RViz 定位位姿约 `(-3.057, -2.451)`（home_site）。
+2. TDT 生成当前位姿 → 路点 0 的平滑接近轨迹 `wp_approach_p0.csv`（6.34 m，最小障碍距离 0.70 m），通过 `FollowPath` 到达路点 0（约 6.9 s），在路点 0 停车作为巡点起点。
+3. 执行原顺序轨迹 `wp_save_smooth_route.csv`（40.67 m，0→1→…→9），`FollowPath` 返回 `status=4 (SUCCEEDED)`，耗时 **37.11 s**；全程无 `/cmd_shoot` 发布者。
+
+实际记录（`--record-csv`）结果：
+- 实际运动轨迹长度 **40.44 m**；命令速度均值 **1.20 m/s**、中位数 1.32 m/s、最大 1.56 m/s
+- 中间段（除首尾 1 s）命令速度最小 0.34 m/s、P5 0.61 m/s，无 0 速停车
+- 路点实际通过距离及时间（严格按 0→…→9 顺序）：
+
+| 路点 | 最近距离 | 到达时间 |
+|---|---:|---:|
+| 0 | 0.055 m | 0.00 s |
+| 1 | 0.008 m | 6.19 s |
+| 2 | 0.146 m | 7.71 s |
+| 3 | 0.070 m | 13.76 s |
+| 4 | 0.009 m | 15.00 s |
+| 5 | 0.064 m | 21.70 s |
+| 6 | 0.060 m | 23.16 s |
+| 7 | 0.004 m | 29.10 s |
+| 8 | 0.014 m | 30.44 s |
+| 9 | 0.147 m | 36.71 s |
+
+- 导航日志：`Extrapolation Error=0`、`Running backup=0`、`Optimizer fail=0`、`Control loop missed=0`，`Reached the goal!` 1 次
+- 轨迹记录保存在 Jetson：`~/maps/b105/route_run_approach.csv`、`~/maps/b105/route_run_original_order.csv`
+- 测试完成后已执行 `bash ~/start_nav.sh stop`，机器人停止。
