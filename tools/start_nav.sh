@@ -31,12 +31,16 @@ esac
 #   SENTRY_NAV_SPEED_LEVELS=0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80
 #   SENTRY_NAV_SPEED_POLICY_FILE=<path> (default speed_policy_1p8.json)
 #   SENTRY_NAV_DUAL_LIDAR=1|0 (default 1: MID360S + T100; 0: MID360S only)
+#   SENTRY_NAV_POLICY_FLOOR=0..1 (default 0.75; 1.0 uses full safety cap)
+#   SENTRY_NAV_LAT_ACCEL=<m/s2> (default 4.0)
 speed_policy=${SENTRY_NAV_SPEED_POLICY:-rl}
 dual_lidar=${SENTRY_NAV_DUAL_LIDAR:-1}
 default_speed_levels='0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80'
 default_policy_file="$tools/speed_policy_1p8.json"
 speed_levels=${SENTRY_NAV_SPEED_LEVELS:-$default_speed_levels}
 speed_policy_file=${SENTRY_NAV_SPEED_POLICY_FILE:-$default_policy_file}
+policy_floor=${SENTRY_NAV_POLICY_FLOOR:-0.750000}
+lat_accel=${SENTRY_NAV_LAT_ACCEL:-4.000000}
 t100_driver=${SENTRY_T100_DRIVER_DIR:-$HOME/t100_lidar_driver}
 export SENTRY_T100_DRIVER_DIR="$t100_driver"
 case "$dual_lidar" in
@@ -63,6 +67,30 @@ except Exception:
     fi
     if [[ $speed_policy == rl && -n "${SENTRY_NAV_SPEED_LEVELS:-}" && -z "${SENTRY_NAV_SPEED_POLICY_FILE:-}" && $speed_levels != "$default_speed_levels" ]]; then
         echo '自定义 SENTRY_NAV_SPEED_LEVELS 时需同时设置 SENTRY_NAV_SPEED_POLICY_FILE，或使用 SENTRY_NAV_SPEED_POLICY=rule。' >&2
+        exit 2
+    fi
+    if ! policy_floor="$(python3 -c '
+import sys
+try:
+ v=float(sys.argv[1])
+ if not (0.0 <= v <= 1.0): raise ValueError
+ print(f"{v:.6f}")
+except Exception:
+ raise SystemExit(1)
+' "$policy_floor")"; then
+        echo 'SENTRY_NAV_POLICY_FLOOR 无效（需 0~1 数值）。' >&2
+        exit 2
+    fi
+    if ! lat_accel="$(python3 -c '
+import sys
+try:
+ v=float(sys.argv[1])
+ if not (v > 0.0): raise ValueError
+ print(f"{v:.6f}")
+except Exception:
+ raise SystemExit(1)
+' "$lat_accel")"; then
+        echo 'SENTRY_NAV_LAT_ACCEL 无效（需正数）。' >&2
         exit 2
     fi
 fi
@@ -239,7 +267,7 @@ speed_limit_args=(
     -p obstacle_stop:=0.450000
     -p obstacle_margin:=0.300000
     -p obstacle_decel:=6.000000
-    -p lat_accel:=4.000000
+    -p "lat_accel:=$lat_accel"
     -p recovery_level:=0.800000
     -p recovery_hold_s:=2.500000
     -p upshift_hold_s:=0.150000
@@ -262,7 +290,7 @@ if [[ $speed_policy == rl ]]; then
         -p "policy_file:=$speed_policy_file"
         -p continuous_target:=true
         -p policy_temperature:=0.050000
-        -p policy_floor_fraction:=0.750000
+        -p "policy_floor_fraction:=$policy_floor"
         -p policy_target_tau:=0.350000
         -p jerk_limit:=8.000000
     )
