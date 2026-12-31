@@ -33,8 +33,12 @@ esac
 #   SENTRY_NAV_DUAL_LIDAR=1|0 (default 1: MID360S + T100; 0: MID360S only)
 #   SENTRY_NAV_POLICY_FLOOR=0..1 (default 0.75; 1.0 uses full safety cap)
 #   SENTRY_NAV_LAT_ACCEL=<m/s2> (default 4.0)
+#   SENTRY_NAV_SPIN_MODE=0|2|4 (default 2: 默认小陀螺 tracking 请求；0 关闭)
+#   SENTRY_NAV_JOY_TELEOP=0|1|auto (default auto: /dev/input/js0 存在时启用手柄)
 speed_policy=${SENTRY_NAV_SPEED_POLICY:-rl}
 dual_lidar=${SENTRY_NAV_DUAL_LIDAR:-1}
+spin_mode=${SENTRY_NAV_SPIN_MODE:-2}
+joy_teleop=${SENTRY_NAV_JOY_TELEOP:-auto}
 default_speed_levels='0.0,0.15,0.30,0.50,0.80,1.20,1.60,1.80'
 default_policy_file="$tools/speed_policy_1p8.json"
 speed_levels=${SENTRY_NAV_SPEED_LEVELS:-$default_speed_levels}
@@ -46,6 +50,17 @@ export SENTRY_T100_DRIVER_DIR="$t100_driver"
 case "$dual_lidar" in
     0|1) ;;
     *) echo 'SENTRY_NAV_DUAL_LIDAR 仅支持 1 或 0。' >&2; exit 2 ;;
+esac
+case "$spin_mode" in
+    0|2|4) ;;
+    *) echo 'SENTRY_NAV_SPIN_MODE 仅支持 0、2 或 4。' >&2; exit 2 ;;
+esac
+case "$joy_teleop" in
+    0|1) ;;
+    auto)
+        if [[ -e /dev/input/js0 ]]; then joy_teleop=1; else joy_teleop=0; fi
+        ;;
+    *) echo 'SENTRY_NAV_JOY_TELEOP 仅支持 0、1 或 auto。' >&2; exit 2 ;;
 esac
 if [[ $action != stop && $action != status ]]; then
     case "$speed_policy" in
@@ -389,9 +404,26 @@ if [[ $dual_lidar == 1 ]]; then
         -p output_topic:=/t100/cloud_odom
 fi
 spawn observer python3 "$tools/navigation_diagnostics/chassis_observer.py"
+# 手柄手动优先 mux：导航 /cmd_vel_raw 与 /cmd_vel_manual 二选一，
+# 继电器改从 /cmd_vel_relay_input 取速度（都在云台坐标系）。
+spawn joy_mux python3 "$tools/cmd_vel_manual_mux.py" --ros-args \
+    -r __node:=cmd_vel_manual_mux \
+    -p nav_topic:=/cmd_vel_raw -p manual_topic:=/cmd_vel_manual \
+    -p output_topic:=/cmd_vel_relay_input
 spawn relay python3 "$tools/nav_relay.py" --ros-args -p mode:=none \
     -p world_hold:=false -p max_linear_speed:=1.8 -p linear_command_scale:=0.70 \
-    -p spin_rate:=3.0 -p max_total_wz:=3.0
+    -p spin_rate:=3.0 -p max_total_wz:=3.0 \
+    -p input_cmd_topic:=/cmd_vel_relay_input
+if [[ $joy_teleop == 1 ]]; then
+    joy_prefix="$(ros2 pkg prefix joy 2>/dev/null || true)"
+    if [[ -z $joy_prefix || ! -x "$joy_prefix/lib/joy/joy_node" ]]; then
+        echo '缺少 joy 包的 joy_node，无法启用手柄。' >&2
+        exit 1
+    fi
+    spawn joy_node "$joy_prefix/lib/joy/joy_node" --ros-args -r __node:=joy_node \
+        -p device_id:=0 -p deadzone:=0.08 -p autorepeat_rate:=20.0
+    spawn joy_teleop python3 "$tools/joy_teleop.py" --ros-args -r __node:=joy_teleop
+fi
 sleep 2
 verify_children
 # Firmware small-spin: tracking==2 gives CHASSIS_AUTO_SPIN (3 rad/s closed loop)
@@ -400,7 +432,7 @@ verify_children
 # Spawn last so stop_owned signals it first; it publishes mode 0 for a short
 # release window on exit.
 spawn spin python3 "$tools/nav_spin_request.py" \
-    --mode 2 --rate-hz 10.0 --release-sec 0.6
+    --mode "$spin_mode" --rate-hz 10.0 --release-sec 0.6
 sleep 1.5
 verify_children
 trap - EXIT INT TERM HUP
@@ -412,5 +444,8 @@ else
     echo '导航已激活。'
 fi
 echo "速度限制器已启用：policy=$speed_policy，档位=[$speed_levels] m/s；近场探测已启用；双雷达=${dual_lidar}。"
-echo '小陀螺自转（默认 tracking==2，约 3 rad/s；决策节点到达增益区可请求 tracking==4 加速至 8 rad/s）与底盘观测已启用；云台保持当前朝向。'
+echo "小陀螺默认请求 mode=${spin_mode}（2=3 rad/s，4=8 rad/s；决策节点到达增益区可请求 4）；手柄遥控=$joy_teleop。"
+if [[ $joy_teleop == 1 ]]; then
+    echo '手柄：按住 LB 接管，左摇杆平移，十字键左右自转，右摇杆/X/B 云台，A=小陀螺3，Y=小陀螺8；松开 LB 归零。'
+fi
 echo '运动前须另行确认地图覆盖和现场安全；bash ~/start_nav.sh stop 停止，发送 /cmd_mode_request=0 可关闭自转。'

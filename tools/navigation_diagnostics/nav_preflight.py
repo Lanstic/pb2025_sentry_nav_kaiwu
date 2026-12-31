@@ -178,6 +178,7 @@ def main(args=None):
     for name in ('pointcloud_self_filter.py', 'chassis_drive.py', 'nav_relay.py', 'nav_sensor_spin.py',
                  'context_speed_limiter.py', 'near_obstacle_detector.py',
                  't100_cloud_adapter.py',
+                 'joy_teleop.py', 'cmd_vel_manual_mux.py',
                  'navigation_diagnostics/nav_health.py', 'navigation_diagnostics/nav_processes.py'):
         path = tools/name
         require(path.is_file(), '缺失脚本 ' + name)
