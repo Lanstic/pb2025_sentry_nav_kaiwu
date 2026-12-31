@@ -37,6 +37,7 @@ import time
 
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import Joy, JointState
 from std_msgs.msg import UInt8 as StdUInt8
@@ -376,7 +377,7 @@ def main(args=None):
     node = JoyTeleop()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         try:
